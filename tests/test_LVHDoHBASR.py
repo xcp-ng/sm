@@ -90,6 +90,9 @@ class TestLVHDoHBASR(unittest.TestCase):
         self.mock_lc = lc_patcher.start()
         xenapi_patcher = mock.patch('SR.XenAPI')
         self.mock_xapi = xenapi_patcher.start()
+        exists_patcher = mock.patch('LVHDoHBASR.os.path.exists', autospec=True)
+        self.mock_exists = exists_patcher.start()
+        self.mock_exists.return_value = True
 
         self.addCleanup(mock.patch.stopall)
 
@@ -144,3 +147,22 @@ class TestLVHDoHBASR(unittest.TestCase):
             mock.call('/sys/block/sdi/device/delete', 'w'),
             mock.call('/sys/block/sdh/device/delete', 'w')],
             any_order=True)
+
+    @mock.patch("builtins.open", new_callable=mock.mock_open())
+    @mock.patch('LVHDoHBASR.glob.glob', autospec=True)
+    def test_sr_delete_skips_nodes_with_no_sysfs_delete(
+            self, mock_glob, mock_open):
+        # Arrange
+        srcmd = self.create_sr_cmd("sr_delete")
+
+        sr = LVHDoHBASR.LVHDoHBASR(srcmd, self.sr_uuid)
+
+        mock_glob.return_value = ['/dev/scinia', '/dev/sdd', '/dev/scinib']
+        self.mock_exists.side_effect = (
+            lambda path: path == '/sys/block/sdd/device/delete')
+
+        # Act
+        srcmd.run(sr)
+
+        # Assert
+        mock_open.assert_called_once_with('/sys/block/sdd/device/delete', 'w')
