@@ -22,6 +22,33 @@ static void transform_header_be_to_le(struct qcow2_header* header){
     SWAP_BE_TO_LE(32, header_length);
 }
 
+/*
+ * pread() for a fd opened with O_DIRECT: buffer, offset and length must be
+ * aligned to the device's logical block size. Read through a bounce buffer
+ * aligned to DIRECT_IO_ALIGN, which covers 512 and 4096 byte logical blocks.
+ */
+static ssize_t aligned_pread(int fd, void *buf, size_t count, off_t offset){
+    off_t start = offset & ~((off_t)DIRECT_IO_ALIGN - 1);
+    size_t head = offset - start;
+    size_t len = (head + count + DIRECT_IO_ALIGN - 1) & ~((size_t)DIRECT_IO_ALIGN - 1);
+    void *bounce;
+    ssize_t ret;
+
+    if(posix_memalign(&bounce, DIRECT_IO_ALIGN, len) != 0){
+        errno = ENOMEM;
+        return -1;
+    }
+    ret = pread(fd, bounce, len, start);
+    if(ret >= 0){
+        ret = ret > (ssize_t)head ? ret - (ssize_t)head : 0;
+        if((size_t)ret > count)
+            ret = count;
+        memcpy(buf, (char *)bounce + head, ret);
+    }
+    free(bounce);
+    return ret;
+}
+
 char* qcow2_get_backing_file(struct qcow2_header* header, int fd, uint64_t device_offset){
     int err, backing_file_name_size;
     char* backing_file_name;
@@ -33,7 +60,7 @@ char* qcow2_get_backing_file(struct qcow2_header* header, int fd, uint64_t devic
             fprintf(stderr, "Failed to allocate for backing file name");
             exit(EXIT_FAILURE);
         }
-        err = pread(fd, backing_file_name, header->backing_file_size, header->backing_file_offset+device_offset);
+        err = aligned_pread(fd, backing_file_name, header->backing_file_size, header->backing_file_offset+device_offset);
         if(err < 0){
             fprintf(stderr, "Couldn't read backing file: %s (%d)\n", strerror(errno), errno);
             exit(EXIT_FAILURE);
@@ -402,7 +429,7 @@ struct qcow2_header* get_header_from_device(struct lv* lv, int fd){
         fprintf(stderr, "Couldn't allocate header\n");
         return NULL;
     }
-    err = pread(fd, header, QCOW2_HEADER_SIZE, lv->first_segment.pe_start); //OFFSET need to be offset of LV in device
+    err = aligned_pread(fd, header, QCOW2_HEADER_SIZE, lv->first_segment.pe_start); //OFFSET need to be offset of LV in device
     if (err < 0) {
         fprintf(stderr, "Failed reading file %s\n", lv->name);
         goto err_free_header;
@@ -431,7 +458,7 @@ char* get_backing_file_from_device(struct qcow2_header* header, struct lv* lv, i
 
 static uint32_t read_data_from_qcow2_header(int fd, size_t offset){
     uint32_t data;
-    if(pread(fd, &data, 4, offset) < 1){
+    if(aligned_pread(fd, &data, 4, offset) < 1){
         exit(EXIT_FAILURE); //TODO: Handle error correctly
     }
     data = __builtin_bswap32(data);
@@ -489,6 +516,10 @@ static int fill_scan_info_from_lv(struct lv *lv, struct scan_info *info) {
         return -1;
     }
     struct qcow2_header* header = get_header_from_device(lv, fd);
+    if (header == NULL) {
+        close(fd);
+        return -1;
+    }
 
     info->capacity = header->size;
 
@@ -509,7 +540,13 @@ static int fill_scan_info_from_lv(struct lv *lv, struct scan_info *info) {
     size_t custom_header_offset = find_custom_header(header, fd, lv->first_segment.pe_start);
     if(custom_header_offset){
         struct custom_header custom_header;
-        pread(fd, &custom_header, sizeof(struct custom_header), custom_header_offset);
+        ssize_t ret = aligned_pread(fd, &custom_header, sizeof(struct custom_header), custom_header_offset);
+        if (ret != (ssize_t)sizeof(struct custom_header)) {
+            fprintf(stderr, "Failed reading custom header of %s: %s\n", lv->name, ret < 0 ? strerror(errno) : "short read");
+            free(header);
+            close(fd);
+            return -1;
+        }
         transform_custom_header_bswap(&custom_header);
         info->hidden = custom_header.data;
     }

@@ -23,6 +23,8 @@
 
 #define NAME_MAX_SIZE 512
 
+#define DIRECT_IO_ALIGN 4096
+
 /* Custom header */
 #define CUSTOM_HEADER_TYPE 0x76617465  //vate: it is easy to recognize with hexdump -C
 
