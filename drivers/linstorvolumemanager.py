@@ -329,6 +329,26 @@ class LinstorVolumeManager(object):
     # Used when volume uuid is being updated.
     PROP_UPDATING_UUID_SRC = 'updating-uuid-src'
 
+    # Properties in KV store of COW image info cached
+    # from the image itself to avoid reading it.
+    # See: get_volume_image_info.
+    PROP_HIDDEN = 'hidden'
+    PROP_SIZE_VIRT = 'size-virt'
+    PROP_PARENT_UUID = 'parent-uuid'
+
+    IMAGE_INFO_PROPS = (PROP_HIDDEN, PROP_SIZE_VIRT, PROP_PARENT_UUID)
+
+    # Image info fields, as given to `set_volume_image_info` and
+    # `invalidate_volume_image_info`.
+    IMAGE_INFO_FIELDS = frozenset(('hidden', 'size_virt', 'parent_uuid'))
+
+    # Written before modifying an image. Any other value than a valid one
+    # means the image must be read again.
+    # Note: A key can't be reliably deleted because the KV object is a
+    # snapshot: a key written by another process after its creation is
+    # unknown locally and the deletion is not forwarded to LINSTOR.
+    IMAGE_INFO_INVALID = 'invalid'
+
     # States of property PROP_NOT_EXISTS.
     STATE_EXISTS = '0'
     STATE_NOT_EXISTS = '1'
@@ -1133,10 +1153,15 @@ class LinstorVolumeManager(object):
                 .format(volume_uuid)
             )
 
-        # 1. Copy in temp variables metadata, volume_name and not_exists.
+        # 1. Copy in temp variables metadata, volume_name, not_exists and
+        # image info.
         metadata = volume_properties.get(self.PROP_METADATA)
         volume_name = volume_properties.get(self.PROP_VOLUME_NAME)
         not_exists = volume_properties.get(self.PROP_NOT_EXISTS)
+        image_info = {
+            prop: volume_properties.get(prop)
+            for prop in self.IMAGE_INFO_PROPS
+        }
 
         # 2. Switch to new volume namespace.
         volume_properties.namespace = self._build_volume_namespace(
@@ -1167,6 +1192,14 @@ class LinstorVolumeManager(object):
 
             if volume_name is not None:
                 volume_properties[self.PROP_VOLUME_NAME] = volume_name
+
+            # The image info describes the volume content, it follows it.
+            # Always write it: keys unknown by our KV snapshot are not
+            # removed by `clear`, so the new namespace may contain stale ones.
+            for prop, value in image_info.items():
+                if value is None:
+                    value = self.IMAGE_INFO_INVALID
+                volume_properties[prop] = value
 
             # 5. Ok!
             volume_properties[self.PROP_NOT_EXISTS] = not_exists
@@ -1429,6 +1462,76 @@ class LinstorVolumeManager(object):
         # might still have had its "not-exists" property set.
         volume_properties = self._get_volume_properties(volume_uuid)
         return volume_properties.get(self.PROP_NOT_EXISTS)
+
+    def get_volume_image_info(self, volume_uuid, complete_only=False):
+        """
+        Get the COW image info cached in the KV store.
+        :param str volume_uuid: The volume to read.
+        :param bool complete_only: Return None unless all the fields are
+        valid.
+        :return: A dict with the valid fields among `hidden` (bool),
+        `size_virt` (int) and `parent_uuid` (str, empty if no parent).
+        Missing or invalid fields are absent.
+        :rtype: dict or None
+        """
+
+        volume_properties = self._get_volume_properties(volume_uuid)
+        hidden = volume_properties.get(self.PROP_HIDDEN)
+        size_virt = volume_properties.get(self.PROP_SIZE_VIRT)
+        parent_uuid = volume_properties.get(self.PROP_PARENT_UUID)
+
+        fields = {}
+        if hidden in ('0', '1'):
+            fields['hidden'] = hidden == '1'
+        if size_virt and size_virt.isdigit():
+            fields['size_virt'] = int(size_virt)
+        if parent_uuid is not None and parent_uuid != self.IMAGE_INFO_INVALID:
+            fields['parent_uuid'] = parent_uuid
+
+        if complete_only and set(fields) != self.IMAGE_INFO_FIELDS:
+            return None
+        return fields
+
+    def set_volume_image_info(
+        self, volume_uuid, hidden=None, size_virt=None, parent_uuid=None
+    ):
+        """
+        Write COW image info in the KV store. None values are not written.
+        :param str volume_uuid: The volume to modify.
+        :param bool hidden: Hidden flag of the image.
+        :param int size_virt: Virtual size of the image.
+        :param str parent_uuid: Parent uuid of the image, empty if no parent.
+        """
+
+        volume_properties = self._get_volume_properties(volume_uuid)
+        if hidden is not None:
+            volume_properties[self.PROP_HIDDEN] = '1' if hidden else '0'
+        if size_virt is not None:
+            volume_properties[self.PROP_SIZE_VIRT] = str(size_virt)
+        if parent_uuid is not None:
+            volume_properties[self.PROP_PARENT_UUID] = parent_uuid
+
+    def invalidate_volume_image_info(
+        self, volume_uuid, hidden=True, size_virt=True, parent_uuid=True
+    ):
+        """
+        Mark COW image info as invalid in the KV store. Must be called before
+        modifying the image: a crash after this point forces the next read
+        to use the image.
+        :param str volume_uuid: The volume to modify.
+        :param bool hidden: Invalidate the hidden flag.
+        :param bool size_virt: Invalidate the virtual size.
+        :param bool parent_uuid: Invalidate the parent uuid.
+        """
+
+        volume_properties = self._get_volume_properties(volume_uuid)
+        for prop, invalidate in (
+            (self.PROP_HIDDEN, hidden),
+            (self.PROP_SIZE_VIRT, size_virt),
+            (self.PROP_PARENT_UUID, parent_uuid)
+        ):
+            if invalidate:
+                volume_properties[prop] = self.IMAGE_INFO_INVALID
 
     def shallow_clone_volume(self, volume_uuid, clone_uuid, persistent=True):
         """
@@ -2814,6 +2917,9 @@ class LinstorVolumeManager(object):
                 # This prefix is mandatory if it exists a snap transaction to
                 # rollback because the original VDI UUID can try to be renamed
                 # with the UUID we are trying to delete...
+                if not volume_uuid.startswith(DELETED_PREFIX):
+                    # Its cached image info is invalidated, it is garbage now.
+                    self.invalidate_volume_image_info(volume_uuid)
                 self.mark_volume_for_deletion(volume_uuid, force=True)
 
         for dest_uuid, src_uuid in updating_uuid_volumes.items():

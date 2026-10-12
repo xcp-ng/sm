@@ -17,7 +17,7 @@
 from sm_typing import Any, Callable, Dict, IO, List, Optional, override
 
 from linstorjournaler import LinstorJournaler
-from linstorvolumemanager import LinstorVolumeManager, LinstorVolumeOpeners
+from linstorvolumemanager import LinstorVolumeManager, LinstorVolumeManagerError, LinstorVolumeOpeners
 
 from concurrent.futures import ThreadPoolExecutor
 import base64
@@ -258,19 +258,41 @@ class LinstorCowUtil:
     def _check(self, vdi_uuid, response):
         return CowUtil.CheckResult(int(response))
 
-    def get_info(self, vdi_uuid, include_parent=True):
+    def get_info(self, vdi_uuid, include_parent=True, store_info=False):
+        # On a hit on the cache, the info comes from the KV store: `sizePhys` and
+        # `sizeAllocated` aren't cached and stay `-1`.
+        # On a miss, the image is read, and with `store_info` the result is written to the KV store for later.
+        # For now, only the master during scan is setting `store_info` to `True`.
+        # Other writers on an image will use `_updating_volume_image_info` to update the info in the cache.
+        # Some callers will use `invalidate_volume_image_info` to invalidate the image cache.
+        # With `include_parent=False`, we can't cache the value of `parent_uuid` and the cache won't be updated.
+        cached_fields = self._linstor.get_volume_image_info(vdi_uuid)
+        image_info = self._get_cached_volume_image_info(vdi_uuid, include_parent, cached_fields)
+        if image_info:
+            return image_info
+
         kwargs = {
             'includeParent': include_parent,
             'resolveParent': False
         }
 
         try:
-            return self._get_info(vdi_uuid, self._extract_uuid, **kwargs)
+            image_info = self._get_info(vdi_uuid, self._extract_uuid, **kwargs)
         except Exception as e:
             # Backward compatibility with non-QCOW2 versions.
-            if str(e).startswith("['UNKNOWN_XENAPI_PLUGIN_FUNCTION', 'getInfo']"):
-                return self._get_vhd_info(vdi_uuid, self._extract_uuid, **kwargs)
-            raise
+            if not str(e).startswith("['UNKNOWN_XENAPI_PLUGIN_FUNCTION', 'getInfo']"):
+                raise
+            image_info = self._get_vhd_info(vdi_uuid, self._extract_uuid, **kwargs)
+
+        # Diagnostic only, the image values will be returned (and stored with
+        # `store_info`): log every cached field whose value differs from the
+        # image.
+        self._log_stale_cached_fields(vdi_uuid, cached_fields, image_info, include_parent)
+
+        # Without parent, we can't store the complete info.
+        if store_info and include_parent:
+            self._store_volume_image_info_in_cache(vdi_uuid, image_info)
+        return image_info
 
     @linstorhostcall('getInfo')
     def _get_info(self, vdi_uuid, response):
@@ -352,7 +374,10 @@ class LinstorCowUtil:
 
     @linstormodifier()
     def create(self, path, size, static, msize=0):
-        return self._call_local_method_or_fail(self._cowutil.create, path, size, static, msize)
+        # A new image has no parent and is not hidden. `size` is already
+        # rounded by `validateAndRoundImageSize`, it's the virtual size.
+        with self._updating_volume_image_info(path, hidden=False, size_virt=size, parent_uuid=''):
+            return self._call_local_method_or_fail(self._cowutil.create, path, size, static, msize)
 
     @linstormodifier()
     def set_size_phys(self, path, size, debug=True):
@@ -360,11 +385,13 @@ class LinstorCowUtil:
 
     @linstormodifier()
     def set_parent(self, path, parentPath, parentRaw=False):
-        return self._call_local_method_or_fail(self._cowutil.setParent, path, parentPath, parentRaw)
+        with self._updating_volume_image_info(path, parent_uuid=self._extract_uuid(parentPath)):
+            return self._call_local_method_or_fail(self._cowutil.setParent, path, parentPath, parentRaw)
 
     @linstormodifier()
     def set_hidden(self, path, hidden=True):
-        return self._call_local_method_or_fail(self._cowutil.setHidden, path, hidden)
+        with self._updating_volume_image_info(path, hidden=hidden):
+            return self._call_local_method_or_fail(self._cowutil.setHidden, path, hidden)
 
     @linstormodifier()
     def set_key(self, path, key_hash):
@@ -376,7 +403,23 @@ class LinstorCowUtil:
 
     @linstormodifier()
     def snapshot(self, path, parent, parentRaw, msize=0, checkEmpty=True):
-        return self._call_local_method_or_fail(self._cowutil.snapshot, path, parent, parentRaw, msize, checkEmpty)
+        # The image info is read in the new image: an empty parent can be
+        # skipped, the image is then linked to the grandparent. If the read
+        # fails, the entries stay invalid, the next scan reads the image.
+        with self._updating_volume_image_info(path, hidden=None, size_virt=None, parent_uuid=None) as values:
+            ret = self._call_local_method_or_fail(
+                self._cowutil.snapshot, path, parent, parentRaw, msize, checkEmpty
+            )
+            try:
+                image_info = self._call_local_method(self._cowutil.getInfo, path, self._extract_uuid)
+                values.update(
+                    hidden=image_info.hidden,
+                    size_virt=image_info.sizeVirt,
+                    parent_uuid=image_info.parentUuid or ''
+                )
+            except Exception as e:
+                util.SMlog(f'Failed to read the image info of {path} after snapshot: {e}')
+            return ret
 
     def inflate(self, journaler, vdi_uuid, vdi_path, new_size, old_size):
         # Only inflate if the LINSTOR volume capacity is not enough.
@@ -432,14 +475,18 @@ class LinstorCowUtil:
             'size': size,
             'jFile': jFile
         }
-        return self._call_method(self._cowutil.setSizeVirt, 'setSizeVirt', path, use_parent=False, **kwargs)
+        with self._updating_volume_image_info(path, size_virt=size):
+            return self._call_method(self._cowutil.setSizeVirt, 'setSizeVirt', path, use_parent=False, **kwargs)
 
     @linstormodifier()
     def set_size_virt_fast(self, path, size):
         kwargs = {
             'size': size
         }
-        return self._call_method(self._cowutil.setSizeVirtFast, 'setSizeVirtFast', path, use_parent=False, **kwargs)
+        with self._updating_volume_image_info(path, size_virt=size):
+            return self._call_method(
+                self._cowutil.setSizeVirtFast, 'setSizeVirtFast', path, use_parent=False, **kwargs
+            )
 
     @linstormodifier()
     def force_parent(self, path, parentPath, parentRaw=False):
@@ -447,7 +494,8 @@ class LinstorCowUtil:
             'parentPath': str(parentPath),
             'parentRaw': parentRaw
         }
-        return self._call_method(self._cowutil.setParent, 'setParent', path, use_parent=False, **kwargs)
+        with self._updating_volume_image_info(path, parent_uuid=self._extract_uuid(parentPath)):
+            return self._call_method(self._cowutil.setParent, 'setParent', path, use_parent=False, **kwargs)
 
     @linstormodifier()
     def force_coalesce(self, path):
@@ -455,6 +503,8 @@ class LinstorCowUtil:
 
     @linstormodifier()
     def force_repair(self, path):
+        # The repair can rewrite the footer: the next scan reads the image.
+        self._linstor.invalidate_volume_image_info(self._extract_uuid(path))
         return self._call_method(self._cowutil.repair, 'repair', path, use_parent=False)
 
     @linstormodifier()
@@ -472,6 +522,91 @@ class LinstorCowUtil:
     # --------------------------------------------------------------------------
     # Helpers.
     # --------------------------------------------------------------------------
+
+    def _get_cached_volume_image_info(self, vdi_uuid, include_parent, cached_info):
+        # Same check as `complete_only`, done here because `get_info` keeps the
+        # partial fields to compare them with the image on a miss.
+        if set(cached_info) != LinstorVolumeManager.IMAGE_INFO_FIELDS:
+            return None
+
+        image_info = CowImageInfo(vdi_uuid)
+        image_info.sizeVirt = cached_info['size_virt']
+        image_info.hidden = cached_info['hidden']
+
+        parent_uuid = cached_info['parent_uuid']
+        try:
+            image_info.path = self._linstor.build_device_path(
+                self._linstor.get_volume_name(vdi_uuid)
+            )
+            # Building the parentPath using `LinstorVolumeManager`
+            # also checks that the parent in the cache exists.
+            if include_parent and parent_uuid:
+                image_info.parentPath = self._linstor.build_device_path(
+                    self._linstor.get_volume_name(parent_uuid)
+                )
+                image_info.parentUuid = parent_uuid
+        except LinstorVolumeManagerError as e:
+            util.SMlog(f'Error reading info about the parent of {vdi_uuid}, ignoring cached info: {e}')
+            return None
+
+        return image_info
+
+    @staticmethod
+    def _log_stale_cached_fields(vdi_uuid, cached_fields, image_info, include_parent):
+        if image_info.error:
+            return
+        image_fields = {
+            'hidden': image_info.hidden,
+            'size_virt': image_info.sizeVirt
+        }
+        if include_parent:
+            image_fields['parent_uuid'] = image_info.parentUuid or ''
+        for field, image_value in image_fields.items():
+            if field in cached_fields and cached_fields[field] != image_value:
+                util.SMlog(
+                    f'Stale image info of {vdi_uuid} in the KV store: {field} is '
+                    f'{cached_fields[field]!r} in the cache, {image_value!r} in the image'
+                )
+
+    def _store_volume_image_info_in_cache(self, vdi_uuid, image_info):
+        try:
+            self._linstor.set_volume_image_info(
+                vdi_uuid,
+                hidden=image_info.hidden,
+                size_virt=image_info.sizeVirt,
+                parent_uuid=image_info.parentUuid or ''
+            )
+        except Exception as e:
+            util.SMlog(f'Failed to store image info of {vdi_uuid} in KV store: {e}')
+
+    @contextlib.contextmanager
+    def _updating_volume_image_info(self, path, **values):
+        """
+        Keep the image info cached in the KV store in sync with an image
+        modification: the fields of `values` are invalidated before and
+        written after, only if the modification succeeded. A None value is
+        not written (unknown, the next scan reads it). `values` is yielded:
+        the caller can change its values, not its fields, once the
+        modification is done.
+        A crash in between leaves invalid entries, so the next `get_info`
+        reads the image.
+        """
+
+        # We make a dict of fields from `LinstorVolumeManager.IMAGE_INFO_FIELDS` existing or not in `**values`
+        field_exists = dict()
+        for field in LinstorVolumeManager.IMAGE_INFO_FIELDS:
+            field_exists[field] = field in values
+
+        vdi_uuid = self._extract_uuid(path)
+        self._linstor.invalidate_volume_image_info(vdi_uuid, **field_exists)
+
+        yield values
+
+        try:
+            self._linstor.set_volume_image_info(vdi_uuid, **values)
+        except Exception as e:
+            # Not fatal: entries are still invalid.
+            util.SMlog(f'Failed to update image info of {vdi_uuid} in KV store: {e}')
 
     def compute_volume_size(self, virtual_size: int) -> int:
         volume_size = virtual_size

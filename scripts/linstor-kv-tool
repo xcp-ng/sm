@@ -16,7 +16,7 @@
 import sys
 sys.path[0] = '/opt/xensource/sm/'
 
-from linstorvolumemanager import get_controller_uri
+from linstorvolumemanager import get_controller_uri, LinstorVolumeManager
 
 import argparse
 import json
@@ -44,6 +44,35 @@ def remove_volume(controller_uri, group_name, vdi_name):
         del kv[key]
 
 
+def remove_volume_image_info(controller_uri, group_name, vdi_name):
+    # Drop the cached COW image info: the next scan reads it from the image.
+    assert vdi_name
+    kv = linstor.KV(
+        group_name,
+        uri=controller_uri,
+        namespace='/xcp/volume/{}'.format(vdi_name)
+    )
+
+    for prop in LinstorVolumeManager.IMAGE_INFO_PROPS:
+        kv.pop(prop, None)
+
+
+def remove_all_volumes_image_info(controller_uri, group_name):
+    kv = linstor.KV(
+        group_name,
+        uri=controller_uri,
+        namespace='/'
+    )
+
+    for key, value in list(kv.items()):
+        if not key.startswith('xcp/volume/'):
+            continue
+        size = key.rindex('/')
+        if key[size + 1:] in LinstorVolumeManager.IMAGE_INFO_PROPS:
+            kv.namespace = key[:size]
+            del kv[key[size + 1:]]
+
+
 def remove_all_volumes(controller_uri, group_name):
     kv = linstor.KV(
         group_name,
@@ -68,6 +97,8 @@ def main():
     action.add_argument('--dump-volumes', action='store_true')
     action.add_argument('--remove-volume', metavar='VDI_UUID')
     action.add_argument('--remove-all-volumes', action='store_true')
+    action.add_argument('--remove-volume-image-info', metavar='VDI_UUID')
+    action.add_argument('--remove-all-volumes-image-info', action='store_true')
 
     args = parser.parse_args()
     controller_uri = get_controller_uri() if args.uri is None else args.uri
@@ -78,6 +109,12 @@ def main():
         remove_volume(controller_uri, args.group_name, args.remove_volume)
     elif args.remove_all_volumes:
         remove_all_volumes(controller_uri, args.group_name)
+    elif args.remove_volume_image_info:
+        remove_volume_image_info(
+            controller_uri, args.group_name, args.remove_volume_image_info
+        )
+    elif args.remove_all_volumes_image_info:
+        remove_all_volumes_image_info(controller_uri, args.group_name)
 
 
 if __name__ == '__main__':

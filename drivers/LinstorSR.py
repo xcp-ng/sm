@@ -1188,7 +1188,8 @@ class LinstorSR(SR.SR):
                 if not VdiType.isCowImage(vdi_type):
                     managed = not volume_metadata.get(HIDDEN_TAG)
                 else:
-                    image_info = LinstorCowUtil(self.session, self._linstor, vdi_type).get_info(vdi_uuid)
+                    image_info = LinstorCowUtil(self.session, self._linstor, vdi_type).get_info(
+                        vdi_uuid, store_info=(self.cmd == 'sr_scan')) # We only populate the KV cache during `sr_scan` on the master
                     managed = not image_info.hidden
                     if image_info.parentUuid:
                         sm_config['vhd-parent'] = image_info.parentUuid
@@ -1472,6 +1473,11 @@ class LinstorSR(SR.SR):
 
         linstorcowutil = LinstorCowUtil(self.session, self._linstor, base_type)
 
+        # The base is renamed back below, the rename carries its cached image
+        # info: invalidate it, so the hidden flag is read in the image and the
+        # next scan reads the rest.
+        self._linstor.invalidate_volume_image_info(base_uuid)
+
         # Un-hide the parent.
         self._linstor.update_volume_metadata(base_uuid, {READ_ONLY_TAG: False})
         if VdiType.isCowImage(base_type):
@@ -1508,7 +1514,9 @@ class LinstorSR(SR.SR):
                 # "Shutdown of the DRBD resource 'XXX failed", so the
                 # volume info remains... The problem is we can't rename
                 # properly the base VDI below this line, so we must change the
-                # UUID of this bad VDI before.
+                # UUID of this bad VDI before. Its cached image info is
+                # invalidated, it is garbage now.
+                self._linstor.invalidate_volume_image_info(vdi_uuid)
                 self._linstor.mark_volume_for_deletion(vdi_uuid, force=True)
         else:
             not_exists_state = self._linstor.get_volume_not_exists_state(vdi_uuid)
@@ -2208,7 +2216,9 @@ class LinstorVDI(VDI.VDI):
             else:
                 cowutil_instance = self.linstorcowutil
 
-            image_info = cowutil_instance.get_info(self.uuid)
+            image_info = cowutil_instance.get_info(
+                self.uuid, store_info=self.sr.cmd == 'sr_scan'
+            )
             self.hidden = image_info.hidden
             self.size = image_info.sizeVirt
             self.parent = image_info.parentUuid
