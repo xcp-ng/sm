@@ -19,7 +19,7 @@ from sm_typing import Any, Optional, override, Literal
 from constants import CBTLOG_TAG, LINSTOR_AUTO_BACKUP_DELAY
 
 try:
-    from linstorcowutil import LinstorCowUtil, MultiLinstorCowUtil
+    from linstorcowutil import LinstorCowUtil, MultiLinstorCowUtil, MAX_MISSES_WITHOUT_POOL, MULTI_MAX_WORKERS
     from linstorjournaler import LinstorJournaler
     from linstorvolumemanager import get_controller_uri
     from linstorvolumemanager import get_controller_node_name
@@ -1241,23 +1241,42 @@ class LinstorSR(SR.SR):
             vdi_uuids.append(vdi_uuid)
 
         # 5. Create VDIs.
-        self._multi_cowutil = MultiLinstorCowUtil(self._linstor.uri, self._group_name)
+        # Count the COW images whose info is missing or invalid in the KV
+        # store: only these ones must be read.
+        misses = sum(
+            1 for vdi_uuid in vdi_uuids
+            if VdiType.isCowImage(volumes_metadata.get(vdi_uuid, {}).get(VDI_TYPE_TAG)) and
+            not self._linstor.get_volume_image_info(vdi_uuid, complete_only=True)
+        )
 
         def load_vdi(vdi_uuid, multi_cowutil):
             vdi = self.vdi(vdi_uuid)
 
             if USE_KEY_HASH and VdiType.isCowImage(vdi.vdi_type):
-                cowutil_instance = multi_cowutil.get_local_cowutil(vdi.vdi_type)
+                if multi_cowutil:
+                    cowutil_instance = multi_cowutil.get_local_cowutil(vdi.vdi_type)
+                else:
+                    cowutil_instance = vdi.linstorcowutil
                 vdi.sm_config_override['key_hash'] = cowutil_instance.get_key_hash(vdi_uuid)
 
             return vdi
 
-        try:
-            self.vdis = {vdi.uuid: vdi for vdi in self._multi_cowutil.run(load_vdi, vdi_uuids)}
-        finally:
-            multi_cowutil = self._multi_cowutil
-            self._multi_cowutil = None
-            del multi_cowutil
+        if misses <= MAX_MISSES_WITHOUT_POOL:
+            util.SMlog(f'Loading VDIs in the main thread ({misses} image info misses)')
+            self.vdis = {vdi_uuid: load_vdi(vdi_uuid, None) for vdi_uuid in vdi_uuids}
+        else:
+            util.SMlog(f'Loading VDIs with a thread pool ({misses} image info misses)')
+            self._multi_cowutil = MultiLinstorCowUtil(self._linstor.uri, self._group_name)
+            try:
+                self.vdis = {
+                    vdi.uuid: vdi for vdi in self._multi_cowutil.run(
+                        load_vdi, vdi_uuids, max_workers=max(1, min(MULTI_MAX_WORKERS, misses))
+                    )
+                }
+            finally:
+                multi_cowutil = self._multi_cowutil
+                self._multi_cowutil = None
+                del multi_cowutil
 
         # 6. Update CBT status of disks either just added
         # or already in XAPI.

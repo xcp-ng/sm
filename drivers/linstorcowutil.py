@@ -785,6 +785,14 @@ class LinstorCowUtil:
                 opterr='Failed to zero out COW image footer {}'.format(path)
             )
 
+# Max number of COW images without valid info in the KV store (i.e. images to
+# read) for which a scan (SR or GC) loads them in the caller's thread. Above it,
+# a `MultiLinstorCowUtil` thread pool is used: each worker opens its own XAPI
+# session and builds its own `LinstorVolumeManager`, which costs more than a
+# few image reads.
+MAX_MISSES_WITHOUT_POOL = 3
+
+
 class MultiLinstorCowUtil:
     class ExecutorData(threading.local):
         def __init__(self):
@@ -804,13 +812,13 @@ class MultiLinstorCowUtil:
     def __del__(self):
         self._cleanup()
 
-    def run(self, func, user_data_list):
+    def run(self, func, user_data_list, max_workers=MULTI_MAX_WORKERS):
         def wrapper(func, user_data):
             if not self._executor_data.session:
                 self._init_executor_thread()
             return func(user_data, self)
 
-        with ThreadPoolExecutor(max_workers=MULTI_MAX_WORKERS, thread_name_prefix="CowUtil") as executor:
+        with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="CowUtil") as executor:
             return executor.map(lambda user_data: wrapper(func, user_data), user_data_list)
 
     def get_local_cowutil(self, vdi_type):

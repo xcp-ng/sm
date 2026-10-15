@@ -57,7 +57,9 @@ from lvmcowutil import LV_PREFIX, LvmCowUtil
 from vditype import VdiType, VdiTypeExtension, VDI_COW_TYPES, VDI_TYPE_TO_EXTENSION
 
 try:
-    from linstorcowutil import LinstorCowUtil, MultiLinstorCowUtil, MANAGER_PLUGIN
+    from linstorcowutil import (
+        LinstorCowUtil, MultiLinstorCowUtil, MANAGER_PLUGIN, MAX_MISSES_WITHOUT_POOL, MULTI_MAX_WORKERS
+    )
     from linstorjournaler import LinstorJournaler
     from linstorvolumemanager import get_controller_uri
     from linstorvolumemanager import LinstorVolumeManager, LinstorVolumeManagerError, LinstorVolumeOpeners
@@ -3831,22 +3833,46 @@ class LinstorSR(SR):
             except Exception as e:
                 all_vdi_info[vdi_uuid] = handle_fail(vdi_uuid, e)
 
-        multi_cowutil = MultiLinstorCowUtil(self._linstor.uri, self._linstor.group_name)
+        # Count the COW images whose info is missing or invalid in the KV
+        # store: only these ones must be read.
+        misses = sum(
+            1 for vdi_uuid, _ in pending_vdis
+            if not self._linstor.get_volume_image_info(vdi_uuid, complete_only=True)
+        )
+
+        local_cowutils = {}
 
         def load_info(vdi, multi_cowutil):
             vdi_uuid, vdi_type = vdi
             try:
-                vdiInfo = multi_cowutil.get_local_cowutil(vdi_type).get_info(vdi_uuid, store_info=True)
+                if multi_cowutil:
+                    cowutil_instance = multi_cowutil.get_local_cowutil(vdi_type)
+                else:
+                    cowutil_instance = local_cowutils.get(vdi_type)
+                    if not cowutil_instance:
+                        cowutil_instance = LinstorCowUtil(self.xapi.session, self._linstor, vdi_type)
+                        local_cowutils[vdi_type] = cowutil_instance
+                vdiInfo = cowutil_instance.get_info(vdi_uuid, store_info=True)
             except Exception as e:
                 vdiInfo = handle_fail(vdi_uuid, e)
             vdiInfo.vdiType = vdi_type
             return vdiInfo
 
-        try:
-            for vdiInfo in multi_cowutil.run(load_info, pending_vdis):
+        if misses <= MAX_MISSES_WITHOUT_POOL:
+            Util.log(f'Loading image info in the main thread ({misses} image info misses)')
+            for vdi in pending_vdis:
+                vdiInfo = load_info(vdi, None)
                 all_vdi_info[vdiInfo.uuid] = vdiInfo
-        finally:
-            del multi_cowutil
+        else:
+            Util.log(f'Loading image info with a thread pool ({misses} image info misses)')
+            multi_cowutil = MultiLinstorCowUtil(self._linstor.uri, self._linstor.group_name)
+            try:
+                for vdiInfo in multi_cowutil.run(
+                    load_info, pending_vdis, max_workers=max(1, min(MULTI_MAX_WORKERS, misses))
+                ):
+                    all_vdi_info[vdiInfo.uuid] = vdiInfo
+            finally:
+                del multi_cowutil
 
         return all_vdi_info
 
