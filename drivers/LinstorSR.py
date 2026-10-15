@@ -1092,9 +1092,11 @@ class LinstorSR(SR.SR):
     def _load_vdis_ex(self):
         # 1. Get existing VDIs in XAPI.
         xenapi = self.session.xenapi
-        xapi_vdi_uuids = set()
-        for vdi in xenapi.SR.get_VDIs(self.sr_ref):
-            xapi_vdi_uuids.add(xenapi.VDI.get_uuid(vdi))
+        xapi_vdi_uuids = {
+            record['uuid'] for record in xenapi.VDI.get_all_records_where(
+                f'field "SR" = "{self.sr_ref}"'
+            ).values()
+        }
 
         # 2. Get volumes info.
         all_volume_info = self._all_volume_info_cache
