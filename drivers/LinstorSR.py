@@ -475,13 +475,18 @@ class LinstorSR(SR.SR):
                     raise xs_errors.XenError('SRUnavailable', opterr=str(e))
 
             if self._linstor:
-                try:
-                    hosts = self._linstor.disconnected_hosts
-                except Exception as e:
-                    raise xs_errors.XenError('SRUnavailable', opterr=str(e))
+                # The disconnected hosts are only logged. Skip them for VDI
+                # commands and the `nop` load of `SR.from_uuid` (VDI refresh in
+                # blktap2): the storage pool query can take ~2 s and these
+                # commands are on the critical path of a live migration.
+                if not self.cmd.startswith('vdi_') and self.cmd != 'nop':
+                    try:
+                        hosts = self._linstor.disconnected_hosts
+                    except Exception as e:
+                        raise xs_errors.XenError('SRUnavailable', opterr=str(e))
 
-                if hosts:
-                    util.SMlog('Failed to join node(s): {}'.format(hosts))
+                    if hosts:
+                        util.SMlog('Failed to join node(s): {}'.format(hosts))
 
                 # Ensure we use a non-locked volume when cowutil is called.
                 if (
