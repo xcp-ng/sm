@@ -2403,7 +2403,11 @@ class LinstorVolumeManager(object):
     def _get_kv_cache(self):
         if self._kv_cache_dirty:
             self._kv_cache = self._create_kv_cache()
+            self._kv_cache_dirty = False
         return self._kv_cache
+
+    def _mark_kv_cache_as_dirty(self):
+        self._kv_cache_dirty = True
 
     def _create_resource_cache(self):
         self._resource_cache = self._linstor.resource_list_raise()
