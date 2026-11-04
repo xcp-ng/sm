@@ -1064,10 +1064,10 @@ class VDI(object):
                           None, self.sr.uuid, abortTest, VDI.POLL_INTERVAL, 0, prefSig=signal.SIGTERM)
 
     def _checkCachedParentMatchesImage(self) -> None:
-        """Called before the first write of a coalesce of this VDI onto its
-        parent: check that its parent in the tree, which can come from cached
-        image info, is the parent in its image. Raise an SMException to
-        cancel the coalesce. Nothing to check by default."""
+        """Called before a write that relies on the parent of this VDI in the
+        tree (coalesce onto it, relink of this VDI): check that this parent,
+        which can come from cached image info, is the parent in its image.
+        Raise an SMException to cancel. Nothing to check by default."""
         pass
 
     def _relinkSkip(self) -> None:
@@ -1874,6 +1874,9 @@ class LinstorVDI(VDI):
             session = child.sr.xapi.session
             sr_uuid = child.sr.uuid
             vdi_uuid = child.uuid
+            # We check that the child has the expected parent from the cache
+            # before relinking.
+            child._checkCachedParentMatchesImage()
             try:
                 self.sr._linstor.ensure_volume_is_not_locked(
                     vdi_uuid, timeout=self.VOLUME_LOCK_TIMEOUT

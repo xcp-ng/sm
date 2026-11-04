@@ -98,6 +98,17 @@ class TestParentCheckedBeforeAnyWrite(unittest.TestCase):
         self.sr.journaler.create.assert_not_called()
         self.vdi.parent._setHidden.assert_not_called()
 
+    def test_relink(self):
+        vdi = mock.Mock()
+        vdi.sr = self.sr
+        vdi.children = [self.vdi]
+        with mock.patch('cleanup.IPCFlag') as ipc_flag, mock.patch('cleanup.blktap2') as blktap:
+            ipc_flag.return_value.test.return_value = False
+            with self.assertRaises(util.SMException):
+                cleanup.LinstorVDI._relinkSkip(vdi)
+        self.check.assert_called_once_with()
+        blktap.VDI.tap_pause.assert_not_called()
+        self.vdi._setParent.assert_not_called()
 
 
 class TestUndoInterruptedCoalesceLeaf(unittest.TestCase):
