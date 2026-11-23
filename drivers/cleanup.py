@@ -1708,7 +1708,7 @@ class LVMVDI(VDI):
         sizeData = self._getCoalescedSizeData(blockSize)
         # The parent gets the metadata of the whole virtual size of the child
         # (it isn't resized yet), whatever the data covers.
-        sizeCoalesced = self.lvmcowutil.calcVolumeSize(self.sizeVirt, sizeData)
+        sizeCoalesced = self.lvmcowutil.calcVolumeSize(self.sizeVirt, sizeData, blockSize)
         Util.log("Coalesced size = %s" % Util.num2str(sizeCoalesced))
         return sizeCoalesced - self.parent.sizeLV
 
