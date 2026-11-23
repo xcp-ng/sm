@@ -1671,7 +1671,10 @@ class LVMVDI(VDI):
     def _calcExtraSpaceForCoalescing(self) -> int:
         if not VdiType.isCowImage(self.parent.vdi_type):
             return 0  # raw parents are never deflated in the first place
-        sizeCoalesced = self.lvmcowutil.calcVolumeSize(self._getCoalescedSizeData())
+        sizeData = self._getCoalescedSizeData()
+        # The parent gets the metadata of the whole virtual size of the child
+        # (it isn't resized yet), whatever the data covers.
+        sizeCoalesced = self.lvmcowutil.calcVolumeSize(self.sizeVirt, sizeData)
         Util.log("Coalesced size = %s" % Util.num2str(sizeCoalesced))
         return sizeCoalesced - self.parent.sizeLV
 
