@@ -977,7 +977,12 @@ class VDI(object):
             allocated_size = vdi.getAllocatedSize()
             coalesced_size = vdi.coalesce()
             endTime = time.time()
-            vdi.sr.recordStorageSpeed(startTime, endTime, coalesced_size)
+            # canLiveCoalesce() divides an allocated size by this speed. Only
+            # a dense image gives a speed in that unit: a sparse one copies
+            # little and would make the storage look far slower than it is.
+            if allocated_size >= VDI.LIVE_LEAF_COALESCE_MAX_SIZE and \
+                    coalesced_size * 2 >= allocated_size:
+                vdi.sr.recordStorageSpeed(startTime, endTime, coalesced_size)
         except util.CommandException as ce:
             # We use try/except for the following piece of code because it runs
             # in a separate process context and errors will not be caught and
@@ -1015,12 +1020,19 @@ class VDI(object):
                     return True
             return IPCFlag(self.sr.uuid).test(FLAG_TYPE_ABORT)
 
+        allocated_size = self.getAllocatedSize()
+        startTime = time.time()
         try:
             util.fistpoint.activate_custom_fn(
                 "cleanup_coalesceVHD_inject_failure",
                 util.inject_failure)
             Util.runAbortable(lambda: VDI._doCoalesceCowImage(self), None,
                     self.sr.uuid, abortTest, VDI.POLL_INTERVAL, timeOut)
+            # For _coalesceLeaf(): how fast an image written this way is
+            # merged, in allocated bytes, whatever its density.
+            if allocated_size >= VDI.LIVE_LEAF_COALESCE_MAX_SIZE:
+                self.sr.lastCoalesceSpeed = self.sr.calcStorageSpeed(
+                    startTime, time.time(), allocated_size)
         except:
             # Exception at this phase could indicate a failure in COW coalesce
             # or a kill of COW coalesce by runAbortable due to timeOut
@@ -2106,6 +2118,7 @@ class SR(object):
             Util.log("Requested no SR locking")
         self.name = self.xapi.srRecord["name_label"]
         self._failedCoalesceTargets = []
+        self.lastCoalesceSpeed = None
 
         if not self.xapi.isPluggedHere():
             if force:
@@ -2765,10 +2778,15 @@ class SR(object):
         complete due to external changes, namely vdi_delete and vdi_snapshot
         that alter leaf-coalescibility of vdi"""
         tracker = self.CoalesceTracker(self)
-        while not vdi.canLiveCoalesce(self.getStorageSpeed()):
+        speed = self.getStorageSpeed()
+        while not vdi.canLiveCoalesce(speed):
             prevSizePhys = vdi.getSizePhys()
+            self.lastCoalesceSpeed = None
             if not self._snapshotCoalesce(vdi):
                 return False
+            # The speed log holds dense merges, and a sparse leaf merges
+            # much faster for the same allocated size.
+            speed = self.lastCoalesceSpeed or self.getStorageSpeed()
             if tracker.abortCoalesce(prevSizePhys, vdi.getSizePhys()):
                 tracker.printReasoning()
                 raise util.SMException("VDI {uuid} could not be coalesced"
