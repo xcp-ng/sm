@@ -1529,6 +1529,7 @@ class TestSR(unittest.TestCase):
         mock_abortable.side_effect = self.runAbortable
         mock_vhdutil.return_value.check.return_value = cowutil.CowUtil.CheckResult.Success
         mock_vhdutil.return_value.isCoalesceableOnRemote.return_value = False
+        mock_vhdutil.return_value.coalesce.return_value = 0
 
         sr_uuid = uuid4()
         sr = create_cleanup_sr(self.xapi_mock, uuid=str(sr_uuid))
