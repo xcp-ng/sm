@@ -2128,6 +2128,7 @@ class SR(object):
         self.name = self.xapi.srRecord["name_label"]
         self._failedCoalesceTargets = []
         self.lastCoalesceSpeed = None
+        self._liveMergeTime: Optional[float] = None
 
         if not self.xapi.isPluggedHere():
             if force:
@@ -2919,6 +2920,8 @@ class SR(object):
                 return False
 
             uuid = vdi.uuid
+            self._liveMergeTime = None
+            pauseStart = time.time()
             if not coalesce_on_remote:
                 vdi.pause(failfast=True)
             try:
@@ -2934,6 +2937,12 @@ class SR(object):
                 vdi = self.getVDI(uuid)
                 if vdi:
                     vdi.ensureUnpaused()
+                if not coalesce_on_remote:
+                    Util.log("Leaf-coalesce of %s: paused %.1f s, %s" % (
+                        uuid, time.time() - pauseStart,
+                        "merge not completed" if self._liveMergeTime is None
+                        else "of which %.1f s for the merge" %
+                        self._liveMergeTime))
                 self._delete_running_file(vdi)
                 vdiOld = self.getVDI(self.TMP_RENAME_PREFIX + uuid)
                 if vdiOld:
@@ -2971,7 +2980,9 @@ class SR(object):
             if vdi.getConfig(vdi.DB_LEAFCLSC) == vdi.LEAFCLSC_FORCE:
                 Util.log("Leaf-coalesce forced, will not use timeout")
                 timeout = 0
+            mergeStart = time.time()
             vdi._coalesceCowImage(timeout, paused=True)
+            self._liveMergeTime = time.time() - mergeStart
             util.fistpoint.activate("LVHDRT_coaleaf_after_coalesce", self.uuid)
             vdi.parent.validate(True)
             #vdi._verifyContents(timeout / 2)
