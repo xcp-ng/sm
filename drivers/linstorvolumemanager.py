@@ -644,6 +644,24 @@ class LinstorVolumeManager(object):
                     break
         return disconnected_hosts
 
+    def set_controller_properties(self):
+        """
+        Set controller properties required by the SR.
+        Each property is set on a best-effort basis, and failure to set one
+        is ignored.
+        """
+
+        properties = {
+            'AutoDbExport/Cron': 'off'
+        }
+
+        for key, value in properties.items():
+            result = self._linstor.controller_set_prop(key, value)
+            error_str = self._get_error_str(result)
+
+            if error_str:
+                self._logger(f'Could not set controller property `{key}` to `{value}`: {error_str}')
+
     def check_volume_exists(self, volume_uuid):
         """
         Check if a volume exists in the SR.
