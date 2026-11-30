@@ -183,7 +183,7 @@ class EXTSR(FileSR.FileSR):
 
         try:
             numdevs = len(self.dconf['device'].split(','))
-            cmd = ["lvcreate", "-n", sr_uuid]
+            cmd = ["lvcreate", "-W", "n", "-n", sr_uuid]
             if numdevs > 1:
                 lowest = -1
                 for dev in self.dconf['device'].split(','):
