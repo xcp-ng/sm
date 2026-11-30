@@ -502,6 +502,8 @@ class VDI(object):
     """Object representing a VDI of a COW-based SR"""
 
     POLL_INTERVAL = 1
+    # The VDI is paused while a live coalesce is polled for completion.
+    LIVE_POLL_INTERVAL = 0.1
     POLL_TIMEOUT = 30
     DEVICE_MAJOR = 202
 
@@ -1005,7 +1007,7 @@ class VDI(object):
         uuid = self.extractUuid(vdi_path)
         return self.sr.vdis[uuid].vdi_type == VdiType.RAW
 
-    def _coalesceCowImage(self, timeOut):
+    def _coalesceCowImage(self, timeOut, paused=False):
         Util.log("  Running COW coalesce on %s" % self)
         def abortTest():
             if self.cowutil.isCoalesceableOnRemote():
@@ -1029,7 +1031,9 @@ class VDI(object):
                 "cleanup_coalesceVHD_inject_failure",
                 util.inject_failure)
             Util.runAbortable(lambda: VDI._doCoalesceCowImage(self), None,
-                    self.sr.uuid, abortTest, VDI.POLL_INTERVAL, timeOut)
+                    self.sr.uuid, abortTest,
+                    VDI.LIVE_POLL_INTERVAL if paused else VDI.POLL_INTERVAL,
+                    timeOut)
             # For _coalesceLeaf(): how fast an image written this way is
             # merged, in allocated bytes, whatever its density.
             if allocated_size >= VDI.LIVE_LEAF_COALESCE_MAX_SIZE:
@@ -2947,7 +2951,7 @@ class SR(object):
             if vdi.getConfig(vdi.DB_LEAFCLSC) == vdi.LEAFCLSC_FORCE:
                 Util.log("Leaf-coalesce forced, will not use timeout")
                 timeout = 0
-            vdi._coalesceCowImage(timeout)
+            vdi._coalesceCowImage(timeout, paused=True)
             util.fistpoint.activate("LVHDRT_coaleaf_after_coalesce", self.uuid)
             vdi.parent.validate(True)
             #vdi._verifyContents(timeout / 2)
