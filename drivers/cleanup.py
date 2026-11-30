@@ -209,12 +209,17 @@ class Util:
             finally:
                 wait_pid = 0
                 rc = -1
-                count = 0
-                while wait_pid == 0 and count < 10:
+                waited = 0.0
+                while wait_pid == 0 and waited < 20:
                     wait_pid, rc = os.waitpid(pid, os.WNOHANG)
                     if wait_pid == 0:
-                        time.sleep(2)
-                        count += 1
+                        # The child usually exits within milliseconds of
+                        # setting its result flag.
+                        # The VDI may be paused and measuring the coalesce
+                        # speed so doing the sleep shorter is important.
+                        delay = min(2, max(0.05, waited))
+                        time.sleep(delay)
+                        waited += delay
 
                 if wait_pid == 0:
                     Util.log("runAbortable: wait for process completion timed out")
