@@ -3,6 +3,8 @@ from sm_typing import Any, Optional, Set, override
 import errno
 import os
 import stat
+import struct
+import tempfile
 import unittest
 import unittest.mock as mock
 import uuid
@@ -452,6 +454,89 @@ hidden: 0
         self.assertEqual(vdi_uuid, config['vdi_uuid'])
         self.assertEqual("vdi_attach_from_config",
                          config['command'])
+
+    @staticmethod
+    def make_qcow2_header(vsize, cluster_bits=16, l1_size=1,
+                          backing=None, extended_l2=False):
+        """
+        A minimal but valid qcow2 header: magic, version 3, a backing file
+        name string at the given offset and the fields we care about.
+        """
+        parent = backing.encode() if backing else b""
+        backing_offset = 2048 if parent else 0
+        header = struct.pack(
+            ">IIQIIQIIQQIIQQ",
+            0x514649FB, 2, backing_offset, len(parent), cluster_bits,
+            vsize, 0, l1_size, 1024, 737280, 11, 0, 0,
+            (0x10 if extended_l2 else 0))
+        blob = header.ljust(2048)
+        if parent:
+            blob = blob + parent
+        return blob
+
+    def create_qcow2_vdi(self, tmpdir, vdi_uuid, backing=None,
+                         extended_l2=False):
+        path = os.path.join(tmpdir, f"{vdi_uuid}.qcow2")
+        with open(path, "wb") as f:
+            f.write(self.make_qcow2_header(2 * 1024 ** 3,
+                                           backing=backing,
+                                           extended_l2=extended_l2))
+        sr = mock.MagicMock()
+        sr.path = tmpdir
+        return createFakeFileVDI(sr, vdi_uuid, VdiType.QCOW2)
+
+    def test_reset_leaf_qcow2_parent(self):
+        """
+        Must rebuild the leaf with qemu-img create, keeping the parent,
+        cluster size and extended_l2 from the leaf header.
+        No file is deleted: qemu-img create opens the target with
+        O_CREAT|O_TRUNC, which replaces the old leaf in place.
+        """
+        import qcow2util
+        from qcow2util import QCowUtil
+
+        tmpdir = tempfile.mkdtemp()
+        try:
+            vdi_uuid = str(uuid.uuid4())
+            parent_uuid = str(uuid.uuid4())
+            parent_path = os.path.join(tmpdir, f"{parent_uuid}.qcow2")
+            with open(parent_path, "wb") as f:
+                f.write(self.make_qcow2_header(2 * 1024 ** 3))
+            vdi = self.create_qcow2_vdi(tmpdir, vdi_uuid,
+                                        backing=parent_path,
+                                        extended_l2=True)
+            child_path = os.path.join(tmpdir, f"{vdi_uuid}.qcow2")
+            created = []
+
+            with mock.patch.object(QCowUtil, "_ioretry") as mock_ioretry, \
+                 mock.patch.object(QCowUtil, "getHidden", return_value=True), \
+                 mock.patch.object(QCowUtil, "setHidden") as mock_sethidden:
+                mock_ioretry.side_effect = lambda cmd, text=True: \
+                    (created.append(cmd), "")[1]
+
+                vdi.reset_leaf("sr_uuid", vdi_uuid)
+
+            # Assert: exactly one command, with the parent kept, the leaf
+            # 64KiB cluster size and extended_l2=on preserved
+            self.assertEqual(1, len(created))
+            self.assertEqual(
+                [qcow2util.QEMU_IMG, "create", "-q", "-u",
+                 "-f", "qcow2",
+                 "-F", "qcow2", "-b", parent_path,
+                 "-o", "cluster_size=65536,extended_l2=on",
+                 child_path, "2147483648"],
+                created[0])
+
+            # The hidden flag read before the recreate is restored on the fresh image
+            mock_sethidden.assert_called_once_with(child_path, True)
+        finally:
+            # TestFileVDI.setUp patches FileSR.os.unlink, which is the global
+            # os module, so os.unlink (hence shutil.rmtree and
+            # TemporaryDirectory) removes nothing during the test.
+            # os.remove is not patched, clean with it.
+            for name in os.listdir(tmpdir):
+                os.remove(os.path.join(tmpdir, name))
+            os.rmdir(tmpdir)
 
 
 class FakeSharedFileSR(FileSR.SharedFileSR):
