@@ -980,8 +980,8 @@ class VDI(object):
     @staticmethod
     def _doCoalesceCowImage(vdi: "VDI"):
         try:
-            startTime = time.time()
             allocated_size = vdi.getAllocatedSize()
+            startTime = time.time()
             coalesced_size = vdi.coalesce()
             endTime = time.time()
             # canLiveCoalesce() divides an allocated size by this speed. Only
