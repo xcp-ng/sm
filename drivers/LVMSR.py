@@ -1969,9 +1969,6 @@ class LVMVDI(VDI.VDI):
         if self.sr.legacyMode:
             raise xs_errors.XenError('Unimplemented', opterr='In legacy mode')
 
-        if not VdiType.isCowImage(self.vdi_type):
-            raise xs_errors.XenError('Unimplemented', opterr='RAW formats not supported')
-
         # Ensure that every involved VDIs aren't RAW
         for vdi in [self, dest]:
             vdi._loadThis()
