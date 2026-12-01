@@ -345,7 +345,7 @@ class RevertLogEntry(BaseLogEntry):
         return cls(
             dest=RevertLogDestinationVDI.from_dict(data["dest"]),  # type: ignore # Version checked
             src=RevertLogVDI.from_dict(data["src"]),  # type: ignore # Version checked
-            inserted=RevertLogVDI.from_dict(data["inserted"]) #type: ignore # Version checked
+            inserted=RevertLogVDI.from_dict(data["inserted"]) # type: ignore # Version checked
         )
 
 # ==============================================================================
@@ -551,13 +551,13 @@ class LinstorSR(SR.SR):
                             try:
                                 self._reconnect()
                             except Exception:
-                                raise e
+                                raise e from e
                         journaler = self._get_journaler()
                         if self._has_critical_journals(journaler):
                             raise xs_errors.XenError(
                                 "SRUnavailable", opterr="Critical journals are pending. A scan is required."
                             )
-                        raise e
+                        raise
                     self._vdi_shared_time = time.time()
 
             if self.srcmd.cmd != 'sr_create' and self.srcmd.cmd != 'sr_detach':
@@ -615,7 +615,7 @@ class LinstorSR(SR.SR):
                         ) or len(
                             journaler.get_all(LinstorJournaler.INFLATE)
                         ) or len(
-                            self._journaler.get_all(LinstorJournaler.CLONE)
+                            journaler.get_all(LinstorJournaler.CLONE)
                         )
 
                         if load_vdis:
@@ -949,7 +949,7 @@ class LinstorSR(SR.SR):
 
     def _has_critical_journals(self, journaler) -> bool:
         for key in self._CRITICAL_JOURNALS:
-            if any(journaler.getAll(key)):
+            if any(journaler.get_all(key)):
                 return True
         return False
 
@@ -2565,9 +2565,6 @@ class LinstorVDI(VDI.VDI):
             )
         elif depth >= self.linstorcowutil.cowutil.getMaxChainLength():
             raise xs_errors.XenError('SnapshotChainTooLong')
-
-        if not VdiType.isCowImage(self.vdi_type):
-            return # There is no depth concept outside of cow images
 
     def update_from_disk(self):
         """Update properties based on the disk content"""
