@@ -45,6 +45,13 @@ MIN_QCOW_SIZE: Final = QCOW2_DEFAULT_CLUSTER_SIZE
 
 MAX_QCOW_SIZE: Final = 17589500641280 # Max size so that the fully allocated size with metadata is under the max size of EXT4 (17592185061376 bytes fully allocated)
 
+# Granularity of the virtual size of a QCOW2 image created or resized by SM.
+# It matches VHD_BLOCK_SIZE so both formats give the same size for the same
+# request. A size that is not a multiple of 512 KiB (8 CBT blocks of 64 KiB)
+# makes the CBT bitmap end in a partially used byte, and some backup tools
+# then read past the end of the disk.
+QCOW2_SIZE_ALIGNMENT: Final = 2 * 1024 * 1024 # 2 MiB
+
 QEMU_IMG: Final = "/usr/bin/qemu-img"
 QCOW2_HELPER = "/opt/xensource/libexec/qcow2_helper"
 
@@ -766,7 +773,8 @@ class QCowUtil(CowUtil):
                 opterr="VDI size must be between 1 MB and {} MB".format(MAX_QCOW_SIZE // (1024 * 1024))
             )
 
-        return util.roundup(QCOW2_DEFAULT_CLUSTER_SIZE, size)
+        # MAX_QCOW_SIZE is only 1 MiB-aligned, so clamp to it after rounding.
+        return min(util.roundup(QCOW2_SIZE_ALIGNMENT, size), MAX_QCOW_SIZE)
 
     @override
     def getKeyHash(self, path: str) -> Optional[str]:
