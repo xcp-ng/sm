@@ -761,6 +761,35 @@ class TestCBT(unittest.TestCase):
         self.assertEqual(result, expected_result)
 
     @testlib.with_context
+    @mock.patch('VDI.cbtutil', autospec=True)
+    @mock.patch('VDI.VDI._cbt_log_exists', autospec=True)
+    @mock.patch('lock.LockImplementation', autospec=True)
+    def test_list_changed_blocks_masks_bits_beyond_disk(self, context,
+                                                        mock_lock,
+                                                        mock_log, mock_cbt):
+        # Create the test object and initialise
+        self.vdi = TestVDI(self.sr, self.vdi_uuid)
+        self._set_initial_state(self.vdi, True)
+        # Set up scenario such that metadata chain looks like
+        # source_vdi->snap_vdi->target_vdi
+        snap_uuid = "snapUUID"
+        target_uuid = "targetUUID"
+        self.xenapi.VDI.get_uuid.return_value = target_uuid
+        mock_cbt.get_cbt_child.side_effect = [snap_uuid, target_uuid]
+        # 1 MiB + 256 KiB: 20 CBT blocks, stored in 3 bytes (24 bits).
+        vdi_size = 1310720
+        all_set = bitarray('1') * 24
+        mock_cbt.get_cbt_size.return_value = vdi_size
+        mock_cbt.get_cbt_bitmap.side_effect = [all_set.tobytes(),
+                                               all_set.tobytes()]
+        expected_bitmap = bitarray('1') * 20 + bitarray('0') * 4
+        expected_string = base64.b64encode(expected_bitmap.tobytes()).decode()
+        expected_result = xmlrpc.client.dumps((expected_string, ), "", True)
+
+        result = self.vdi.list_changed_blocks()
+        self.assertEqual(result, expected_result)
+
+    @testlib.with_context
     @mock.patch('VDI.cbtutil.get_cbt_size')
     @mock.patch('VDI.cbtutil.get_cbt_child')
     @mock.patch('VDI.cbtutil._call_cbt_util')
