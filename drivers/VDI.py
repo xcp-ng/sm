@@ -733,6 +733,12 @@ class VDI(object):
 
                 # Check if we have reached "vdi_to"
                 if curr_vdi == vdi_to:
+                    # The bitmap is a whole number of bytes, so it can hold
+                    # more bits than the disk has CBT blocks. Never report
+                    # those trailing bits as changed: they are beyond the end
+                    # of the disk.
+                    nb_blocks = (vdi_size + CBT_BLOCK_SIZE - 1) // CBT_BLOCK_SIZE
+                    merged_bitmap[nb_blocks:] = False
                     encoded_string = base64.b64encode(merged_bitmap.tobytes()).decode()
                     return xmlrpc.client.dumps((encoded_string, ), "", True)
         # TODO: Check 2: If both VDIs still exist,
