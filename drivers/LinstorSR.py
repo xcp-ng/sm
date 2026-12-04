@@ -750,8 +750,11 @@ class LinstorSR(SR.SR):
                 opterr='no such group: {}'.format(self._group_name)
             )
 
-        if self._monitor_db_quorum and self.is_master():
-            self._linstor.set_drbd_ha_properties(DATABASE_VOLUME_NAME)
+        if self.is_master():
+            if self._monitor_db_quorum:
+                self._linstor.set_drbd_ha_properties(DATABASE_VOLUME_NAME)
+
+            self._linstor.set_controller_properties()
 
     @override
     @_locked_load
