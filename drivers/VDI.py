@@ -28,6 +28,7 @@ import os
 import base64
 from constants import CBTLOG_TAG
 from bitarray import bitarray
+from contextlib import contextmanager
 from vditype import VdiType
 import uuid
 from constants import CBT_BLOCK_SIZE
@@ -268,6 +269,36 @@ class VDI(object):
             alert_str = ("Resizing of CBT metadata for disk %s failed."
                          % vdi_uuid)
             self._disable_cbt_on_error(alert_name, alert_str)
+
+    def _get_hosts_to_pause_for_resize(self, vdi_uuid):
+        attached = util.get_hosts_attached_on(self.session, [vdi_uuid])
+        migration = attached and util.get_vdi_migration(self.session, vdi_uuid)
+        if migration:
+            raise xs_errors.XenError('VDISize', opterr='%s in progress' % migration)
+        return attached
+
+    @contextmanager
+    def _paused_for_resize(self, sr_uuid, vdi_uuid, attached):
+        # On unpause, the tapdisks reopen the image and the guests are told
+        # about the new size.
+        if not attached:
+            yield
+            return
+        import blktap2
+        if not blktap2.VDI.tap_pause_all_or_none(self.session, sr_uuid, vdi_uuid):
+            raise util.SMException("failed to pause VDI %s" % vdi_uuid)
+        old_size = self.size
+        try:
+            yield
+        except BaseException as e:
+            if not blktap2.VDI.tap_unpause(self.session, sr_uuid, vdi_uuid,
+                                           resize=self.size != old_size):
+                raise util.SMException("failed to unpause VDI %s after a failed resize: %s" %
+                                       (vdi_uuid, e)) from e
+            raise
+        if not blktap2.VDI.tap_unpause(self.session, sr_uuid, vdi_uuid,
+                                       resize=self.size != old_size):
+            raise util.SMException("VDI %s resized but failed to unpause it" % vdi_uuid)
 
     def delete(self, sr_uuid, vdi_uuid, data_only=False) -> None:
         """Delete this VDI.

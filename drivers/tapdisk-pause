@@ -120,6 +120,7 @@ class Tapdisk:
         self.activate_parents = False
         if args.get("activate_parents") == "true":
             self.activate_parents = True
+        self.resize = args.get("resize") == "true"
 
     def _pathRefresh(self):
         # LVM rename check
@@ -257,7 +258,26 @@ class Tapdisk:
         util.SMlog("Calling tap unpause with minor %d" % self.minor)
         tapdisk = blktap2.Tapdisk.from_minor(self.minor)
         tapdisk.unpause(self.vdi_type, self.realpath, self.secondary, self.cbtlog)
+
+        if self.resize:
+            # Best effort: the tapdisk is unpaused anyway
+            try:
+                self._notifyResize()
+            except Exception as e:
+                util.SMlog("Failed to notify the resize of %s: %s" % (self.path, e))
         return str(True)
+
+    def _notifyResize(self):
+        # Ask tapback to notify the guests of the new size of the VDI.
+        import xen.lowlevel.xs  # pylint: disable=import-error
+        xs = xen.lowlevel.xs.xs()
+        for domid in xs.ls("", "backend/vbd3") or []:
+            for devid in xs.ls("", "backend/vbd3/%s" % domid) or []:
+                path = "backend/vbd3/%s/%s" % (domid, devid)
+                # xs.read() returns bytes
+                if xs.read("", path + "/params") == self.path.encode():
+                    util.SMlog("Notifying resize of %s" % path)
+                    xs.write("", path + "/resize-device", "1")
 
 
 if __name__ == "__main__":

@@ -453,6 +453,102 @@ hidden: 0
         self.assertEqual("vdi_attach_from_config",
                          config['command'])
 
+    def create_resize_vdi(self):
+        sr = mock.MagicMock()
+        sr.path = "sr_path"
+        vdi = createFakeFileVDI(sr, 'some VDI UUID')
+        vdi.sr = sr
+        vdi.session = mock.MagicMock()
+        vdi.exists = True
+        vdi.size = 10 * 1024 * 1024 * 1024
+        vdi.cowutil = mock.MagicMock()
+        vdi.cowutil.validateAndRoundImageSize.side_effect = lambda size: size
+        vdi.cowutil.getSizeVirt.return_value = 12 * 1024 * 1024 * 1024
+        vdi._db_update = mock.MagicMock()
+        return vdi
+
+    @mock.patch('VDI.VDI.resize_cbt')
+    @mock.patch('FileSR.util.get_hosts_attached_on', autospec=True, return_value=[])
+    @mock.patch('blktap2.VDI.tap_pause_all_or_none')
+    def test_resize_detached(self, mock_pause, mock_attached, mock_resize_cbt):
+        vdi = self.create_resize_vdi()
+
+        vdi.resize('some SR UUID', vdi.uuid, 12 * 1024 * 1024 * 1024)
+
+        mock_pause.assert_not_called()
+        self.assertEqual(vdi.size, 12 * 1024 * 1024 * 1024)
+
+    @mock.patch('VDI.VDI.resize_cbt')
+    @mock.patch('FileSR.util.get_hosts_attached_on', autospec=True,
+                return_value=['host ref'])
+    @mock.patch('blktap2.VDI.tap_unpause', return_value=True)
+    @mock.patch('blktap2.VDI.tap_pause_all_or_none', return_value=True)
+    def test_resize_attached(self, mock_pause, mock_unpause, mock_attached, mock_resize_cbt):
+        vdi = self.create_resize_vdi()
+
+        manager = mock.Mock()
+        manager.attach_mock(mock_pause, 'pause')
+        manager.attach_mock(vdi.cowutil.setSizeVirt, 'setSizeVirt')
+        manager.attach_mock(mock_resize_cbt, 'resize_cbt')
+        manager.attach_mock(mock_unpause, 'unpause')
+
+        vdi.resize('some SR UUID', vdi.uuid, 12 * 1024 * 1024 * 1024)
+
+        self.assertEqual(
+            [c[0] for c in manager.mock_calls],
+            ['pause', 'setSizeVirt', 'resize_cbt', 'unpause'])
+        mock_unpause.assert_called_once_with(
+            vdi.session, 'some SR UUID', vdi.uuid, resize=True)
+
+    @mock.patch('VDI.VDI.resize_cbt')
+    @mock.patch('FileSR.util.get_hosts_attached_on', autospec=True,
+                return_value=['host ref'])
+    @mock.patch('blktap2.VDI.tap_pause_all_or_none', return_value=True)
+    def test_resize_attached_during_migration(self, mock_pause, mock_attached, mock_resize_cbt):
+        vdi = self.create_resize_vdi()
+        vdi.session.xenapi.VDI.get_VBDs.return_value = ['vbd']
+        vdi.session.xenapi.VM.get_current_operations.return_value = {'task': 'migrate_send'}
+
+        with self.assertRaises(xs_errors.SROSError) as e:
+            vdi.resize('some SR UUID', vdi.uuid, 12 * 1024 * 1024 * 1024)
+
+        self.assertEqual(e.exception.errno, 79)  # VDISize
+        self.assertIn('migrate_send in progress', str(e.exception))
+        mock_pause.assert_not_called()
+        vdi.cowutil.setSizeVirt.assert_not_called()
+        mock_resize_cbt.assert_not_called()
+
+    @mock.patch('FileSR.util.get_hosts_attached_on', autospec=True,
+                return_value=['host ref'])
+    @mock.patch('blktap2.VDI.tap_unpause', return_value=True)
+    @mock.patch('blktap2.VDI.tap_pause_all_or_none', return_value=True)
+    def test_resize_attached_failure_reverts_and_unpauses(
+            self, mock_pause, mock_unpause, mock_attached):
+        vdi = self.create_resize_vdi()
+        vdi.cowutil.setSizeVirt.side_effect = util.CommandException(1)
+
+        with self.assertRaises(xs_errors.SROSError) as e:
+            vdi.resize('some SR UUID', vdi.uuid, 12 * 1024 * 1024 * 1024)
+
+        self.assertEqual(e.exception.errno, 79)  # VDISize
+        # The journal is in the SR, not in the current directory
+        vdi.cowutil.revert.assert_called_once_with(
+            vdi.path, os.path.join('sr_path', FileSR.JOURNAL_FILE_PREFIX + vdi.uuid))
+        mock_unpause.assert_called_once_with(
+            vdi.session, 'some SR UUID', vdi.uuid, resize=False)
+
+    @mock.patch('FileSR.util.get_hosts_attached_on', autospec=True, return_value=[])
+    def test_resize_revert_failure_keeps_error(self, mock_attached):
+        vdi = self.create_resize_vdi()
+        vdi.cowutil.setSizeVirt.side_effect = util.CommandException(1)
+        # vhd-util already reverted and removed the journal
+        vdi.cowutil.revert.side_effect = util.CommandException(2)
+
+        with self.assertRaises(xs_errors.SROSError) as e:
+            vdi.resize('some SR UUID', vdi.uuid, 12 * 1024 * 1024 * 1024)
+
+        self.assertEqual(e.exception.errno, 79)  # VDISize
+
 
 class FakeSharedFileSR(FileSR.SharedFileSR):
     """
@@ -751,3 +847,29 @@ class TestFileSR(unittest.TestCase):
         sr.attach(None)
 
         mock_chmod.assert_called_with(mount_dst, mode=0o700)
+
+    @mock.patch('FileSR.lock.Lock', autospec=True)
+    @mock.patch('SRCommand.SRCommand._run', autospec=True)
+    def test_vdi_resize_takes_sr_lock(self, mock_run, mock_lock):
+        sr_uuid = str(uuid.uuid4())
+        sr = FileSR.FileSR(None, sr_uuid)
+        sr.uuid = sr_uuid
+        sr.dconf = {'location': '/some/path'}
+        sr.load(sr_uuid)
+        sr.vdi = mock.MagicMock()
+        sr.cleanup = mock.MagicMock()
+        sr_lock = mock_lock.return_value
+
+        def check_locked(srcmd, sr, target):
+            sr_lock.acquire.assert_called_once_with()
+            sr_lock.release.assert_not_called()
+        mock_run.side_effect = check_locked
+
+        srcmd = SRCommand.SRCommand(FileSR.DRIVER_INFO)
+        srcmd.cmd = 'vdi_resize'
+        srcmd.vdi_uuid = str(uuid.uuid4())
+
+        srcmd._run_locked(sr)
+
+        mock_run.assert_called_once()
+        sr_lock.release.assert_called_once_with()

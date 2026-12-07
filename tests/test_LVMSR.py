@@ -17,6 +17,8 @@ import vhdutil
 from vditype import VdiType
 
 import testlib
+import util
+import xs_errors
 
 PV_FOR_VG_DATA = "/dev/mapper/3600a098038314650465d523777417142"
 
@@ -697,6 +699,7 @@ class TestLVMVDI(unittest.TestCase, Stubs):
 
         lvutil_patcher = mock.patch('LVMSR.lvutil', autospec=True)
         self.mock_lvutil = lvutil_patcher.start()
+        self.mock_lvutil.calcSizeLV.return_value = 4 * 1024 * 1024
         vdi_util_patcher = mock.patch('VDI.util', autospec=True)
         self.mock_vdi_util = vdi_util_patcher.start()
         sr_util_patcher = mock.patch('LVMSR.util')
@@ -992,3 +995,316 @@ class TestLVMVDI(unittest.TestCase, Stubs):
         self.assertIsNotNone(snap)
         xapi_session.xenapi.VDI.add_to_other_config.assert_called_once_with(
             vdi_ref, cleanup.VDI.DB_LEAFCLSC, cleanup.VDI.LEAFCLSC_DISABLED)
+
+
+GiB = 1024 * 1024 * 1024
+MiB = 1024 * 1024
+
+
+class TestCBTLogSize(unittest.TestCase):
+    def test_minimum(self):
+        self.assertEqual(LVMSR.calcCBTLogSize(0), 4 * MiB)
+        self.assertEqual(LVMSR.calcCBTLogSize(1 * GiB), 4 * MiB)
+        # Biggest VHD: 4080 KiB of bitmap + header
+        self.assertEqual(LVMSR.calcCBTLogSize(2040 * GiB), 4 * MiB)
+
+    def test_header_counted(self):
+        # 4 MiB of bitmap, the header doesn't fit in 4 MiB
+        self.assertEqual(LVMSR.calcCBTLogSize(2048 * GiB), 8 * MiB)
+
+    def test_big_sizes(self):
+        self.assertEqual(LVMSR.calcCBTLogSize(3 * 1024 * GiB), 8 * MiB)
+        self.assertEqual(LVMSR.calcCBTLogSize(16 * 1024 * GiB), 36 * MiB)
+        self.assertEqual(LVMSR.calcCBTLogSize(64 * 1024 * GiB), 132 * MiB)
+
+    def test_bitmap_fits(self):
+        # Same computation as bitmap_size() of blktap
+        for size in [1, 300 * GiB + 512, 2048 * GiB - 512, 2048 * GiB + 512,
+                     (1 << 45) + 64 * 1024 + 1]:
+            blocks = -(-size // (64 * 1024))
+            needed = 48 + -(-blocks // 8)
+            log_size = LVMSR.calcCBTLogSize(size)
+            self.assertGreaterEqual(log_size, needed)
+            self.assertEqual(log_size % lvutil.LVM_SIZE_INCREMENT, 0)
+
+    def test_ensure_cbt_space(self):
+        sr = mock.MagicMock()
+        LVMSR.LVMSR.ensureCBTSpace(sr, 3 * 1024 * GiB)
+        sr._ensureSpaceAvailable.assert_called_once_with(8 * MiB)
+
+
+class TestLVMVDIResize(unittest.TestCase):
+    HOST_REF = 'OpaqueRef:host'
+
+    def patch(self, *args, **kwargs):
+        patcher = mock.patch(*args, **kwargs)
+        self.addCleanup(patcher.stop)
+        return patcher.start()
+
+    @override
+    def setUp(self):
+        self.mock_util = self.patch('LVMSR.util')
+        self.patch('VDI.util', self.mock_util)
+        self.mock_check = self.patch('LVMSR.RefCounter.checkLocked')
+        self.mock_resize_cbt = self.patch('VDI.VDI.resize_cbt')
+        self.patch('VDI.VDI.get_params', autospec=True, return_value='params')
+        self.mock_pause = self.patch('blktap2.VDI.tap_pause_all_or_none', return_value=True)
+        self.mock_unpause = self.patch('blktap2.VDI.tap_unpause', return_value=True)
+
+        self.mock_util.roundup.side_effect = lambda inc, size: -(-size // inc) * inc
+        self.mock_util.get_vdi_migration.return_value = None
+        # util is a mock: raise the real exception
+        self.mock_util.SMException = util.SMException
+        self.attach_on()
+
+    def attach_on(self, *hosts):
+        self.mock_util.get_hosts_attached_on.return_value = list(hosts)
+
+    def create_vdi(self, vdi_type=VdiType.VHD, provision='thick'):
+        vdi = LVMSR.LVMVDI.__new__(LVMSR.LVMVDI)
+        vdi.sr = mock.MagicMock()
+        vdi.sr.is_shared.return_value = False
+        vdi.sr.provision = provision
+        vdi.sr.uuid = 'some SR UUID'
+        vdi.sr.srcmd.params = {'vdi_ref': 'vdi ref'}
+        vdi.sr.lvmCache.getSize.return_value = 12 * GiB
+        vdi.session = mock.MagicMock()
+        vdi.uuid = 'some VDI UUID'
+        vdi.vdi_type = vdi_type
+        vdi.lvname = 'VHD-some VDI UUID'
+        vdi.path = '/dev/VG_XenStorage-some SR UUID/VHD-some VDI UUID'
+        vdi.hidden = False
+        vdi.size = 10 * GiB
+        # Fully inflated thin VDI or thick VDI.
+        vdi.utilisation = 10 * GiB + 8 * MiB
+        vdi.cowutil = mock.MagicMock()
+        vdi.cowutil.validateAndRoundImageSize.side_effect = lambda size: size
+        vdi.cowutil.getSizeVirt.return_value = 12 * GiB
+        vdi.cowutil.getParentChain.return_value = {vdi.uuid: vdi.lvname, 'parent': 'parent LV'}
+        vdi.lvmcowutil = mock.MagicMock()
+        vdi.lvmcowutil.calcVolumeSize.side_effect = lambda size: size + 8 * MiB
+        vdi._loadThis = mock.MagicMock()
+        vdi._get_blocktracking_status = mock.MagicMock(return_value=False)
+        return vdi
+
+    def enable_cbt(self, vdi, log_size=4 * MiB):
+        vdi._get_blocktracking_status.return_value = True
+        cbt_log = vdi.uuid + '.cbtlog'
+        sizes = {vdi.lvname: 12 * GiB, cbt_log: log_size}
+        vdi.sr.lvmCache.getSize.side_effect = lambda name: sizes[name]
+        return cbt_log
+
+    def test_resize_detached_thin_stays_deflated(self):
+        vdi = self.create_vdi(provision='thin')
+
+        self.assertEqual(vdi.resize(vdi.sr.uuid, vdi.uuid, 12 * GiB), 'params')
+
+        self.mock_util.get_vdi_migration.assert_not_called()
+        self.mock_pause.assert_not_called()
+        vdi.lvmcowutil.inflate.assert_not_called()
+        vdi.cowutil.setSizeVirtFast.assert_called_once_with(vdi.path, 12 * GiB)
+
+    def test_resize_attached_thin(self):
+        self.attach_on(self.HOST_REF)
+        vdi = self.create_vdi(provision='thin')
+
+        manager = mock.Mock()
+        manager.attach_mock(self.mock_pause, 'pause')
+        manager.attach_mock(vdi.lvmcowutil.inflate, 'inflate')
+        manager.attach_mock(vdi.cowutil.setSizeVirtFast, 'setSizeVirtFast')
+        manager.attach_mock(self.mock_resize_cbt, 'resize_cbt')
+        manager.attach_mock(self.mock_unpause, 'unpause')
+
+        vdi.resize(vdi.sr.uuid, vdi.uuid, 12 * GiB)
+
+        # The VDI stays inflated
+        self.assertEqual(
+            [c[0] for c in manager.mock_calls],
+            ['pause', 'inflate', 'setSizeVirtFast', 'resize_cbt', 'unpause'])
+        vdi.lvmcowutil.inflate.assert_called_once_with(
+            vdi.sr.journaler, vdi.sr.uuid, vdi.uuid, VdiType.VHD, 12 * GiB + 8 * MiB)
+        self.mock_unpause.assert_called_once_with(
+            vdi.session, vdi.sr.uuid, vdi.uuid, resize=True)
+
+    def test_resize_attached_raw(self):
+        self.attach_on(self.HOST_REF)
+        vdi = self.create_vdi(vdi_type=VdiType.RAW)
+
+        vdi.resize(vdi.sr.uuid, vdi.uuid, 12 * GiB)
+
+        vdi.sr.lvmCache.setSize.assert_called_once_with(vdi.lvname, 12 * GiB)
+        self.mock_unpause.assert_called_once_with(
+            vdi.session, vdi.sr.uuid, vdi.uuid, resize=True)
+
+    def test_resize_attached_on_shared_sr(self):
+        self.attach_on(self.HOST_REF)
+        vdi = self.create_vdi()
+        vdi.sr.is_shared.return_value = True
+
+        with self.assertRaises(xs_errors.SROSError) as e:
+            vdi.resize(vdi.sr.uuid, vdi.uuid, 12 * GiB)
+
+        self.assertEqual(e.exception.errno, 79)  # VDISize
+        self.mock_pause.assert_not_called()
+        vdi.lvmcowutil.inflate.assert_not_called()
+        vdi.cowutil.setSizeVirtFast.assert_not_called()
+
+    def test_resize_detached_qcow2_activates_chain(self):
+        self.mock_check.return_value = (0, 0)
+        vdi = self.create_vdi(vdi_type=VdiType.QCOW2)
+
+        vdi.resize(vdi.sr.uuid, vdi.uuid, 12 * GiB)
+
+        # Temporary activations, undone by SR.cleanup()
+        self.assertEqual(vdi.sr.lvActivator.mock_calls, [
+            mock.call.activate(vdi.uuid, vdi.lvname, True, False),
+            mock.call.activate('parent', 'parent LV', False, False)])
+
+    def test_resize_attached_qcow2_keeps_chain_active(self):
+        self.attach_on(self.HOST_REF)
+        self.mock_check.return_value = (0, 1)
+        vdi = self.create_vdi(vdi_type=VdiType.QCOW2)
+
+        vdi.resize(vdi.sr.uuid, vdi.uuid, 12 * GiB)
+
+        # Nothing that SR.cleanup() would deactivate under the tapdisk
+        self.assertEqual(vdi.sr.lvActivator.mock_calls, [])
+        vdi.cowutil.setSizeVirtFast.assert_called_once_with(vdi.path, 12 * GiB)
+
+    def test_resize_attached_failure_unpauses(self):
+        self.attach_on(self.HOST_REF)
+        vdi = self.create_vdi()
+        error = Exception('resize failed')
+        vdi.cowutil.setSizeVirtFast.side_effect = error
+
+        with self.assertRaises(Exception) as e:
+            vdi.resize(vdi.sr.uuid, vdi.uuid, 12 * GiB)
+
+        self.assertIs(e.exception, error)
+        self.mock_unpause.assert_called_once_with(
+            vdi.session, vdi.sr.uuid, vdi.uuid, resize=False)
+
+    def test_resize_attached_during_migration(self):
+        self.attach_on(self.HOST_REF)
+        self.mock_util.get_vdi_migration.return_value = 'pool_migrate'
+        vdi = self.create_vdi()
+        vdi._get_blocktracking_status.return_value = True
+
+        with self.assertRaises(xs_errors.SROSError) as e:
+            vdi.resize(vdi.sr.uuid, vdi.uuid, 12 * GiB)
+
+        self.assertEqual(e.exception.errno, 79)  # VDISize
+        self.assertIn('pool_migrate in progress', str(e.exception))
+        self.mock_util.get_vdi_migration.assert_called_once_with(vdi.session, vdi.uuid)
+        self.mock_pause.assert_not_called()
+        vdi.sr.lvmCache.setSize.assert_not_called()
+        vdi.cowutil.setSizeVirtFast.assert_not_called()
+        self.mock_resize_cbt.assert_not_called()
+
+    def test_resize_pause_failure(self):
+        self.attach_on(self.HOST_REF)
+        self.mock_pause.side_effect = None
+        self.mock_pause.return_value = False
+        vdi = self.create_vdi()
+
+        with self.assertRaises(util.SMException) as e:
+            vdi.resize(vdi.sr.uuid, vdi.uuid, 12 * GiB)
+
+        # Nothing changed
+        self.assertIn('failed to pause', str(e.exception))
+        self.mock_unpause.assert_not_called()
+        vdi.lvmcowutil.inflate.assert_not_called()
+        vdi.cowutil.setSizeVirtFast.assert_not_called()
+
+    def test_resize_cbt_log_grown(self):
+        self.attach_on(self.HOST_REF)
+        vdi = self.create_vdi()
+        cbt_log = self.enable_cbt(vdi)
+        new_size = 3 * 1024 * GiB
+        vdi.cowutil.getSizeVirt.return_value = new_size
+
+        manager = mock.Mock()
+        manager.attach_mock(vdi.sr.lvmCache.setSize, 'setSize')
+        manager.attach_mock(self.mock_pause, 'pause')
+
+        vdi.resize(vdi.sr.uuid, vdi.uuid, new_size)
+
+        # The bitmap of 3 TiB (6 MiB) doesn't fit in 4 MiB: the log is grown
+        # before pausing, to the size of a log created for 3 TiB.
+        self.assertEqual(manager.mock_calls[:2], [
+            mock.call.setSize(cbt_log, 8 * MiB),
+            mock.call.pause(vdi.session, vdi.sr.uuid, vdi.uuid)])
+
+    def test_resize_cbt_log_big_enough(self):
+        self.attach_on(self.HOST_REF)
+        vdi = self.create_vdi()
+        cbt_log = self.enable_cbt(vdi)
+        new_size = 300 * GiB
+        vdi.cowutil.getSizeVirt.return_value = new_size
+
+        # The bitmap of 300 GiB (600 KiB) fits in 4 MiB
+        vdi.resize(vdi.sr.uuid, vdi.uuid, new_size)
+
+        self.assertNotIn(mock.call(cbt_log, mock.ANY), vdi.sr.lvmCache.setSize.call_args_list)
+
+    def test_resize_detached_cbt_log_grown(self):
+        vdi = self.create_vdi()
+        cbt_log = self.enable_cbt(vdi)
+        new_size = 3 * 1024 * GiB
+        vdi.cowutil.getSizeVirt.return_value = new_size
+
+        manager = mock.Mock()
+        manager.attach_mock(vdi.sr.lvmCache.setSize, 'setSize')
+        manager.attach_mock(self.mock_resize_cbt, 'resize_cbt')
+
+        vdi.resize(vdi.sr.uuid, vdi.uuid, new_size)
+
+        # Offline too, the log must hold the bitmap before resize_cbt writes it
+        self.assertEqual(manager.mock_calls, [
+            mock.call.setSize(cbt_log, 8 * MiB),
+            mock.call.resize_cbt(vdi.sr.uuid, vdi.uuid, new_size)])
+        self.mock_pause.assert_not_called()
+
+    def test_resize_unpause_failure_after_resize(self):
+        self.attach_on(self.HOST_REF)
+        self.mock_unpause.return_value = False
+        vdi = self.create_vdi()
+
+        with self.assertRaises(util.SMException) as e:
+            vdi.resize(vdi.sr.uuid, vdi.uuid, 12 * GiB)
+
+        self.assertIn('resized but failed to unpause', str(e.exception))
+        vdi.session.xenapi.VDI.set_virtual_size.assert_called_once_with(
+            'vdi ref', str(12 * GiB))
+        self.mock_unpause.assert_called_once_with(
+            vdi.session, vdi.sr.uuid, vdi.uuid, resize=True)
+
+    def test_resize_failure_and_unpause_failure_keeps_error(self):
+        self.attach_on(self.HOST_REF)
+        self.mock_unpause.return_value = False
+        vdi = self.create_vdi()
+        error = Exception('resize failed')
+        vdi.cowutil.setSizeVirtFast.side_effect = error
+
+        with self.assertRaises(util.SMException) as e:
+            vdi.resize(vdi.sr.uuid, vdi.uuid, 12 * GiB)
+
+        self.assertIn('failed to unpause', str(e.exception))
+        self.assertIn('resize failed', str(e.exception))
+        self.assertIs(e.exception.__cause__, error)
+
+    def test_resize_space_check_counts_cbt_log(self):
+        self.attach_on(self.HOST_REF)
+        vdi = self.create_vdi()
+        self.enable_cbt(vdi)
+        new_size = 3 * 1024 * GiB
+        vdi.sr._ensureSpaceAvailable.side_effect = xs_errors.XenError('SRNoSpace')
+
+        with self.assertRaises(xs_errors.SROSError):
+            vdi.resize(vdi.sr.uuid, vdi.uuid, new_size)
+
+        # The VDI LV grows by 3 TiB - 10 GiB, the CBT log from 4 to 8 MiB
+        vdi.sr._ensureSpaceAvailable.assert_called_once_with(
+            new_size - 10 * GiB + 4 * MiB)
+        vdi.sr.lvmCache.setSize.assert_not_called()
+        self.mock_pause.assert_not_called()

@@ -43,7 +43,7 @@ from constants import CBTLOG_TAG
 geneology: Dict[str, List[str]] = {}
 CAPABILITIES = ["SR_PROBE", "SR_UPDATE", \
                 "VDI_CREATE", "VDI_DELETE", "VDI_ATTACH", "VDI_DETACH", \
-                "VDI_CLONE", "VDI_SNAPSHOT", "VDI_RESIZE", "VDI_MIRROR",
+                "VDI_CLONE", "VDI_SNAPSHOT", "VDI_RESIZE", "VDI_RESIZE_ONLINE", "VDI_MIRROR",
                 "VDI_GENERATE_CONFIG", "ATOMIC_PAUSE", "VDI_CONFIG_CBT",
                 "VDI_ACTIVATE", "VDI_DEACTIVATE", "THIN_PROVISIONING"]
 
@@ -68,7 +68,8 @@ JOURNAL_FILE_PREFIX = ".journal-"
 OPS_EXCLUSIVE = [
         "sr_create", "sr_delete", "sr_probe", "sr_attach", "sr_detach",
         "sr_scan", "vdi_init", "vdi_create", "vdi_delete", "vdi_attach",
-        "vdi_detach", "vdi_resize_online", "vdi_snapshot", "vdi_clone"]
+        "vdi_detach", "vdi_resize", "vdi_resize_online", "vdi_snapshot",
+        "vdi_clone"]
 
 DRIVER_CONFIG = {"ATTACH_FROM_CONFIG_WITH_TAPDISK": True}
 
@@ -703,22 +704,27 @@ class FileVDI(VDI.VDI):
         # We already checked it is a cow image.
         size = self.cowutil.validateAndRoundImageSize(int(size))
 
-        jFile = JOURNAL_FILE_PREFIX + self.uuid
-        try:
-            self.cowutil.setSizeVirt(self.path, size, jFile)
-        except:
-            # Revert the operation
-            self.cowutil.revert(self.path, jFile)
-            raise xs_errors.XenError('VDISize', opterr='resize operation failed')
+        attached = self._get_hosts_to_pause_for_resize(vdi_uuid)
+        with self._paused_for_resize(sr_uuid, vdi_uuid, attached):
+            jFile = os.path.join(self.sr.path, JOURNAL_FILE_PREFIX + self.uuid)
+            try:
+                self.cowutil.setSizeVirt(self.path, size, jFile)
+            except:
+                # Revert the operation
+                try:
+                    self.cowutil.revert(self.path, jFile)
+                except Exception as e:
+                    util.SMlog("Failed to revert the resize of %s: %s" % (self.path, e))
+                raise xs_errors.XenError('VDISize', opterr='resize operation failed')
 
-        old_size = self.size
-        self.size = self.cowutil.getSizeVirt(self.path)
-        st = util.ioretry(lambda: os.stat(self.path))
-        self.utilisation = int(st.st_size)
+            old_size = self.size
+            self.size = self.cowutil.getSizeVirt(self.path)
+            st = util.ioretry(lambda: os.stat(self.path))
+            self.utilisation = int(st.st_size)
 
-        self._db_update()
-        self.sr._update(self.sr.uuid, self.size - old_size)
-        super(FileVDI, self).resize_cbt(self.sr.uuid, self.uuid, self.size)
+            self._db_update()
+            self.sr._update(self.sr.uuid, self.size - old_size)
+            super(FileVDI, self).resize_cbt(self.sr.uuid, self.uuid, self.size)
         return VDI.VDI.get_params(self)
 
     @override

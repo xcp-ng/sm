@@ -61,7 +61,7 @@ DEV_MAPPER_ROOT = os.path.join('/dev/mapper', VG_PREFIX)
 geneology: Dict[str, List[str]] = {}
 CAPABILITIES = ["SR_PROBE", "SR_UPDATE", "SR_TRIM",
         "VDI_CREATE", "VDI_DELETE", "VDI_ATTACH", "VDI_DETACH", "VDI_MIRROR",
-        "VDI_CLONE", "VDI_SNAPSHOT", "VDI_RESIZE", "ATOMIC_PAUSE",
+        "VDI_CLONE", "VDI_SNAPSHOT", "VDI_RESIZE", "VDI_RESIZE_ONLINE", "ATOMIC_PAUSE",
         "VDI_RESET_ON_BOOT/2", "VDI_UPDATE", "VDI_CONFIG_CBT",
         "VDI_ACTIVATE", "VDI_DEACTIVATE"]
 
@@ -86,6 +86,15 @@ OPS_EXCLUSIVE = [
 
 # Log if snapshot pauses VM for more than this many seconds
 LONG_SNAPTIME = 60
+
+# struct cbt_log_metadata, followed by a bitmap of 1 bit per CBT block
+CBT_LOG_HEADER_SIZE = 48
+
+
+def calcCBTLogSize(virtual_size):
+    blocks = (virtual_size + CBT_BLOCK_SIZE - 1) // CBT_BLOCK_SIZE
+    return lvutil.calcSizeLV(CBT_LOG_HEADER_SIZE + (blocks + 7) // 8)
+
 
 class LVMSR(SR.SR):
     DRIVER_TYPE = 'lvhd'
@@ -1335,8 +1344,7 @@ class LVMSR(SR.SR):
 
     def ensureCBTSpace(self, virtual_size=0):
         # Ensure we have space for at least one LV
-        size = max(util.roundup(CBT_BLOCK_SIZE, virtual_size//CBT_BLOCK_SIZE), self.journaler.LV_SIZE)
-        self._ensureSpaceAvailable(size)
+        self._ensureSpaceAvailable(calcCBTLogSize(virtual_size))
 
 
 class LVMVDI(VDI.VDI):
@@ -1582,7 +1590,6 @@ class LVMVDI(VDI.VDI):
             if not self.sr.lvActivator.deactivateAll():
                 raise xs_errors.XenError("SMGeneral", opterr="deactivation")
 
-    # We only support offline resize
     @override
     def resize(self, sr_uuid, vdi_uuid, size) -> str:
         util.SMlog("LVMVDI.resize for %s" % self.uuid)
@@ -1603,42 +1610,56 @@ class LVMVDI(VDI.VDI):
         if size == self.size:
             return VDI.VDI.get_params(self)
 
+        attached = self._get_hosts_to_pause_for_resize(self.uuid)
+        if attached and self.sr.is_shared():
+            # The other hosts would keep the old size of the LV
+            raise xs_errors.XenError('VDISize', opterr='VDI in use on a shared SR')
+
         if not VdiType.isCowImage(self.vdi_type):
             lvSizeOld = self.size
             lvSizeNew = util.roundup(lvutil.LVM_SIZE_INCREMENT, size)
         else:
             lvSizeOld = self.utilisation
             lvSizeNew = self.lvmcowutil.calcVolumeSize(size)
-            if self.sr.provision == "thin":
-                # VDI is currently deflated, so keep it deflated
+            if self.sr.provision == "thin" and not attached:
+                # A detached VDI is deflated, so keep it deflated
                 lvSizeNew = lvSizeOld
         assert(lvSizeNew >= lvSizeOld)
         spaceNeeded = lvSizeNew - lvSizeOld
-        self.sr._ensureSpaceAvailable(spaceNeeded)
 
-        oldSize = self.size
-        if not VdiType.isCowImage(self.vdi_type):
-            self.sr.lvmCache.setSize(self.lvname, lvSizeNew)
-            self.size = self.sr.lvmCache.getSize(self.lvname)
-            self.utilisation = self.size
-        else:
-            if lvSizeNew != lvSizeOld:
-                self.lvmcowutil.inflate(self.sr.journaler, self.sr.uuid, self.uuid, self.vdi_type, lvSizeNew)
-            if self.vdi_type == VdiType.QCOW2:
-                # We only do this for QCOW2 since qemu-img need to read the chain to resize
-                self._chainSetActive(True, True)
-            self.cowutil.setSizeVirtFast(self.path, size)
-            self.size = self.cowutil.getSizeVirt(self.path)
-            self.utilisation = self.sr.lvmCache.getSize(self.lvname)
+        # resize_cbt() and tapdisk need room for the new bitmap
+        logGrowth = 0
+        if self._get_blocktracking_status():
+            cbtLog = self._get_cbt_logname(self.uuid)
+            logSize = calcCBTLogSize(size)
+            logGrowth = max(0, logSize - self.sr.lvmCache.getSize(cbtLog))
+        self.sr._ensureSpaceAvailable(spaceNeeded + logGrowth)
+        if logGrowth:
+            self.sr.lvmCache.setSize(cbtLog, logSize)
 
-        vdi_ref = self.sr.srcmd.params['vdi_ref']
-        self.session.xenapi.VDI.set_virtual_size(vdi_ref, str(self.size))
-        self.session.xenapi.VDI.set_physical_utilisation(vdi_ref,
-                str(self.utilisation))
-        self.sr._updateStats(self.sr.uuid, self.size - oldSize)
-        super(LVMVDI, self).resize_cbt(self.sr.uuid, self.uuid, self.size)
-        if self.vdi_type == VdiType.QCOW2:
-            self._chainSetActive(False, True)
+        with self._paused_for_resize(sr_uuid, vdi_uuid, attached):
+            oldSize = self.size
+            if not VdiType.isCowImage(self.vdi_type):
+                self.sr.lvmCache.setSize(self.lvname, lvSizeNew)
+                self.size = self.sr.lvmCache.getSize(self.lvname)
+                self.utilisation = self.size
+            else:
+                if lvSizeNew != lvSizeOld:
+                    self.lvmcowutil.inflate(self.sr.journaler, self.sr.uuid, self.uuid, self.vdi_type, lvSizeNew)
+                if self.vdi_type == VdiType.QCOW2:
+                    # We only do this for QCOW2 since qemu-img need to read the chain to resize.
+                    # Temporary activation, undone by SR.cleanup(): no-op if attached here.
+                    self._chainSetActive(True, True)
+                self.cowutil.setSizeVirtFast(self.path, size)
+                self.size = self.cowutil.getSizeVirt(self.path)
+                self.utilisation = self.sr.lvmCache.getSize(self.lvname)
+
+            vdi_ref = self.sr.srcmd.params['vdi_ref']
+            self.session.xenapi.VDI.set_virtual_size(vdi_ref, str(self.size))
+            self.session.xenapi.VDI.set_physical_utilisation(vdi_ref,
+                    str(self.utilisation))
+            self.sr._updateStats(self.sr.uuid, self.size - oldSize)
+            super(LVMVDI, self).resize_cbt(self.sr.uuid, self.uuid, self.size)
         return VDI.VDI.get_params(self)
 
     @override
@@ -2330,10 +2351,7 @@ class LVMVDI(VDI.VDI):
     @override
     def _create_cbt_log(self) -> str:
         logname = self._get_cbt_logname(self.uuid)
-        logsize = max(util.roundup(CBT_BLOCK_SIZE, self.size//CBT_BLOCK_SIZE), self.sr.journaler.LV_SIZE)
-        # We choose 4MiB as the minimum for the log size to maintain the old behavior and compute the correct amount
-        # if we need a bigger LV for the CBT (can happen with big QCOW2)
-        self.sr.lvmCache.create(logname, logsize, CBTLOG_TAG)
+        self.sr.lvmCache.create(logname, calcCBTLogSize(self.size), CBTLOG_TAG)
         logpath = super(LVMVDI, self)._create_cbt_log()
         self.sr.lvmCache.deactivateNoRefcount(logname)
         return logpath

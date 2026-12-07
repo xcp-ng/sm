@@ -1535,20 +1535,42 @@ class VDI(object):
         return True
 
     @classmethod
+    def tap_pause_all_or_none(cls, session, sr_uuid, vdi_uuid):
+        """Like tap_pause(), but doesn't leave any host paused on failure."""
+        util.SMlog("Pause request for %s" % vdi_uuid)
+        vdi_ref = session.xenapi.VDI.get_by_uuid(vdi_uuid)
+        session.xenapi.VDI.add_to_sm_config(vdi_ref, 'paused', 'true')
+        sm_config = session.xenapi.VDI.get_sm_config(vdi_ref)
+        paused = []
+        for host_ref in [k[len('host_'):] for k in sm_config if k.startswith('host_')]:
+            if not cls.call_pluginhandler(session, host_ref, sr_uuid, vdi_uuid, "pause"):
+                unpaused = [cls.call_pluginhandler(session, h, sr_uuid, vdi_uuid, "unpause")
+                            for h in paused]
+                if all(unpaused):
+                    session.xenapi.VDI.remove_from_sm_config(vdi_ref, 'paused')
+                return False
+            paused.append(host_ref)
+        return True
+
+    @classmethod
     def tap_unpause(cls, session, sr_uuid, vdi_uuid, secondary=None,
-                    activate_parents=False):
+                    activate_parents=False, resize=False):
         util.SMlog("Unpause request for %s secondary=%s" % (vdi_uuid, secondary))
         vdi_ref = session.xenapi.VDI.get_by_uuid(vdi_uuid)
         sm_config = session.xenapi.VDI.get_sm_config(vdi_ref)
+        success = True
         for key in [x for x in sm_config.keys() if x.startswith('host_')]:
             host_ref = key[len('host_'):]
             util.SMlog("Calling tap-unpause on host %s" % host_ref)
             if not cls.call_pluginhandler(session, host_ref,
-                    sr_uuid, vdi_uuid, "unpause", secondary, activate_parents):
-                # Failed to unpause node
-                return False
-        session.xenapi.VDI.remove_from_sm_config(vdi_ref, 'paused')
-        return True
+                    sr_uuid, vdi_uuid, "unpause", secondary, activate_parents,
+                    resize=resize):
+                # Go on: the other hosts must not stay paused
+                util.SMlog("Failed to unpause %s on host %s" % (vdi_uuid, host_ref))
+                success = False
+        if success:
+            session.xenapi.VDI.remove_from_sm_config(vdi_ref, 'paused')
+        return success
 
     @classmethod
     def tap_refresh(cls, session, sr_uuid, vdi_uuid, activate_parents=False):
@@ -1577,7 +1599,7 @@ class VDI(object):
 
     @classmethod
     def call_pluginhandler(cls, session, host_ref, sr_uuid, vdi_uuid, action,
-            secondary=None, activate_parents=False, failfast=False):
+            secondary=None, activate_parents=False, failfast=False, resize=False):
         """Optionally, activate the parent LV before unpausing"""
         try:
             args = {"sr_uuid": sr_uuid, "vdi_uuid": vdi_uuid,
@@ -1586,6 +1608,8 @@ class VDI(object):
                 args["secondary"] = secondary
             if activate_parents:
                 args["activate_parents"] = "true"
+            if resize:
+                args["resize"] = "true"
             ret = session.xenapi.host.call_plugin(
                     host_ref, PLUGIN_TAP_PAUSE, action,
                     args)

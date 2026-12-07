@@ -1,5 +1,6 @@
 from sm_typing import override
 
+import sys
 import unittest
 import uuid
 from unittest import mock
@@ -81,3 +82,79 @@ class TestTapdiskPause(unittest.TestCase):
         self.mock_tapdisk.pause.assert_not_called()
         self.mock_tapdisk.unpause.assert_called_once_with(
             None, None, None, None)
+
+    def test_unpause_resize_notifies_tapback(self):
+        vdi_uuid = str(uuid.uuid4())
+        sr_uuid = str(uuid.uuid4())
+        args = {
+            'vdi_uuid': vdi_uuid,
+            'sr_uuid': sr_uuid,
+            'resize': 'true'
+        }
+        self.mock_getdev.return_value = (254, 5)
+        test_vdi = self.mock_vdi.VDI.from_uuid.return_value
+        test_vdi._get_blocktracking_status.return_value = False
+
+        vdi_path = '/dev/sm/backend/%s/%s' % (sr_uuid, vdi_uuid)
+        backends = {
+            'backend/vbd3': ['1', '2'],
+            'backend/vbd3/1': ['768'],
+            'backend/vbd3/2': ['768', '832']
+        }
+        # Like xen.lowlevel.xs, read() returns bytes
+        params = {
+            'backend/vbd3/1/768/params': vdi_path.encode(),
+            'backend/vbd3/2/768/params': b'/dev/sm/backend/other/vdi',
+            'backend/vbd3/2/832/params': vdi_path.encode()
+        }
+        xen = mock.MagicMock()
+        xs = xen.lowlevel.xs.xs.return_value
+        xs.ls.side_effect = lambda t, path: backends.get(path)
+        xs.read.side_effect = lambda t, path: params.get(path)
+
+        with mock.patch.dict(sys.modules, {
+                'xen': xen, 'xen.lowlevel': xen.lowlevel,
+                'xen.lowlevel.xs': xen.lowlevel.xs}):
+            self.assertEqual(tapdisk_pause.tapUnpause(self.mock_session, args), 'True')
+
+        self.mock_tapdisk.unpause.assert_called_once()
+        self.assertEqual(xs.write.call_args_list, [
+            mock.call('', 'backend/vbd3/1/768/resize-device', '1'),
+            mock.call('', 'backend/vbd3/2/832/resize-device', '1')])
+
+    def test_unpause_resize_notify_failure_is_not_fatal(self):
+        args = {
+            'vdi_uuid': str(uuid.uuid4()),
+            'sr_uuid': str(uuid.uuid4()),
+            'resize': 'true'
+        }
+        self.mock_getdev.return_value = (254, 5)
+        test_vdi = self.mock_vdi.VDI.from_uuid.return_value
+        test_vdi._get_blocktracking_status.return_value = False
+        xen = mock.MagicMock()
+        xen.lowlevel.xs.xs.return_value.ls.side_effect = RuntimeError('xenstore error')
+
+        with mock.patch.dict(sys.modules, {
+                'xen': xen, 'xen.lowlevel': xen.lowlevel,
+                'xen.lowlevel.xs': xen.lowlevel.xs}):
+            # The tapdisk is unpaused: the unpause must not be reported as failed
+            self.assertEqual(tapdisk_pause.tapUnpause(self.mock_session, args), 'True')
+
+        self.mock_tapdisk.unpause.assert_called_once()
+
+    def test_unpause_without_resize_does_not_notify(self):
+        args = {
+            'vdi_uuid': str(uuid.uuid4()),
+            'sr_uuid': str(uuid.uuid4())
+        }
+        self.mock_getdev.return_value = (254, 5)
+        test_vdi = self.mock_vdi.VDI.from_uuid.return_value
+        test_vdi._get_blocktracking_status.return_value = False
+        xen = mock.MagicMock()
+
+        with mock.patch.dict(sys.modules, {
+                'xen': xen, 'xen.lowlevel': xen.lowlevel,
+                'xen.lowlevel.xs': xen.lowlevel.xs}):
+            tapdisk_pause.tapUnpause(self.mock_session, args)
+
+        xen.lowlevel.xs.xs.assert_not_called()

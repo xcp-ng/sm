@@ -1385,3 +1385,94 @@ class TestTapCtl(unittest.TestCase):
         results = blktap2.TapCtl.major()
 
         self.assertEqual(254, results)
+
+
+class TestCallPluginHandler(unittest.TestCase):
+    def test_unpause_resize(self):
+        session = mock.MagicMock()
+        session.xenapi.host.call_plugin.return_value = 'True'
+
+        self.assertTrue(blktap2.VDI.call_pluginhandler(
+            session, 'host ref', 'sr uuid', 'vdi uuid', 'unpause', resize=True))
+
+        session.xenapi.host.call_plugin.assert_called_once_with(
+            'host ref', blktap2.PLUGIN_TAP_PAUSE, 'unpause',
+            {'sr_uuid': 'sr uuid', 'vdi_uuid': 'vdi uuid', 'failfast': 'False',
+             'resize': 'true'})
+
+
+class TestTapPauseAllOrNone(unittest.TestCase):
+    @override
+    def setUp(self):
+        self.session = mock.MagicMock()
+        self.session.xenapi.VDI.get_sm_config.return_value = {
+            'host_OpaqueRef:a': 'RW', 'host_OpaqueRef:b': 'RW', 'host_OpaqueRef:c': 'RW'}
+        patcher = mock.patch('blktap2.VDI.call_pluginhandler')
+        self.mock_handler = patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def actions(self):
+        return [(c[0][1], c[0][4]) for c in self.mock_handler.call_args_list]
+
+    def test_all_paused(self):
+        self.mock_handler.return_value = True
+
+        self.assertTrue(blktap2.VDI.tap_pause_all_or_none(self.session, 'sr', 'vdi'))
+
+        self.assertEqual(self.actions(), [
+            ('OpaqueRef:a', 'pause'), ('OpaqueRef:b', 'pause'), ('OpaqueRef:c', 'pause')])
+
+    def test_partial_pause_is_undone(self):
+        # host b fails to pause: host a must not stay paused
+        self.mock_handler.side_effect = lambda session, host, sr, vdi, action, *args, **kwargs: \
+            not (host == 'OpaqueRef:b' and action == 'pause')
+
+        self.assertFalse(blktap2.VDI.tap_pause_all_or_none(self.session, 'sr', 'vdi'))
+
+        self.assertEqual(self.actions(), [
+            ('OpaqueRef:a', 'pause'), ('OpaqueRef:b', 'pause'),
+            ('OpaqueRef:a', 'unpause')])
+        self.session.xenapi.VDI.remove_from_sm_config.assert_called_once_with(
+            self.session.xenapi.VDI.get_by_uuid.return_value, 'paused')
+
+    def test_failed_undo_keeps_paused_key(self):
+        # host b fails to pause, host a to unpause
+        self.mock_handler.side_effect = lambda session, host, *args, **kwargs: False \
+            if host == 'OpaqueRef:b' or args[2] == 'unpause' else True
+
+        self.assertFalse(blktap2.VDI.tap_pause_all_or_none(self.session, 'sr', 'vdi'))
+
+        self.session.xenapi.VDI.remove_from_sm_config.assert_not_called()
+
+
+class TestTapUnpause(unittest.TestCase):
+    @override
+    def setUp(self):
+        self.session = mock.MagicMock()
+        self.session.xenapi.VDI.get_sm_config.return_value = {
+            'paused': 'true',
+            'host_OpaqueRef:a': 'RO', 'host_OpaqueRef:b': 'RO', 'host_OpaqueRef:c': 'RO'}
+        patcher = mock.patch('blktap2.VDI.call_pluginhandler')
+        self.mock_handler = patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_unpause_all(self):
+        self.mock_handler.return_value = True
+
+        self.assertTrue(blktap2.VDI.tap_unpause(self.session, 'sr', 'vdi'))
+
+        self.assertEqual(self.mock_handler.call_count, 3)
+        self.session.xenapi.VDI.remove_from_sm_config.assert_called_once_with(
+            self.session.xenapi.VDI.get_by_uuid.return_value, 'paused')
+
+    def test_unpause_failure_unpauses_other_hosts(self):
+        # host b fails to unpause: a and c must not stay paused
+        self.mock_handler.side_effect = lambda session, host, *args, **kwargs: \
+            host != 'OpaqueRef:b'
+
+        self.assertFalse(blktap2.VDI.tap_unpause(self.session, 'sr', 'vdi', resize=True))
+
+        self.assertEqual([c[0][1] for c in self.mock_handler.call_args_list],
+                         ['OpaqueRef:a', 'OpaqueRef:b', 'OpaqueRef:c'])
+        # b is still paused
+        self.session.xenapi.VDI.remove_from_sm_config.assert_not_called()

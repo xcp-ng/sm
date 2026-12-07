@@ -923,6 +923,18 @@ def get_hosts_attached_on_with_vdi_uuid(session, vdi_uuids):
             host_refs[vdi_uuid] = key[len('host_'):]
     return host_refs
 
+def get_vdi_migration(session, vdi_uuid):
+    """Return the VM migration or SXM mirror (destination) the VDI is in, or None"""
+    vdi_ref = session.xenapi.VDI.get_by_uuid(vdi_uuid)
+    if 'base_mirror' in session.xenapi.VDI.get_sm_config(vdi_ref):
+        return 'mirror'
+    for vbd_ref in session.xenapi.VDI.get_VBDs(vdi_ref):
+        vm_ref = session.xenapi.VBD.get_VM(vbd_ref)
+        for op in session.xenapi.VM.get_current_operations(vm_ref).values():
+            if op in ('migrate_send', 'pool_migrate'):
+                return op
+    return None
+
 def get_this_host_address(session):
     host_uuid = get_this_host()
     host_ref = session.xenapi.host.get_by_uuid(host_uuid)
