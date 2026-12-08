@@ -528,7 +528,8 @@ class TestVDI(unittest.TestCase):
         """
         mock_this_host.return_value = str(uuid.uuid4())
 
-        self.mock_session.xenapi.VDI.get_sm_config.return_value = {}
+        self.mock_session.xenapi.VDI.get_sm_config.side_effect = [
+            {}, {'activating': 'True', 'host_href2': 'RO'}]
         self.mock_session.xenapi.host.get_by_uuid.return_value = 'href1'
         self.mock_session.xenapi.VDI.get_by_uuid.return_value = 'vref1'
 
@@ -542,6 +543,105 @@ class TestVDI(unittest.TestCase):
 
         self.assertEqual(46, srose.exception.errno)
         self.assertIn( 'MAP_DUPLICATE_KEY', str(srose.exception))
+
+    @mock.patch('blktap2.time.sleep', autospec=True)
+    @mock.patch('blktap2.util.get_this_host', autospec=True)
+    @mock.patch('blktap2.VDI._attach', autospec=True)
+    @mock.patch('blktap2.VDI.PhyLink', autospec=True)
+    @mock.patch('blktap2.VDI.BackendLink', autospec=True)
+    @mock.patch('blktap2.VDI.NBDLink', autospec=True)
+    @mock.patch('blktap2.Tapdisk')
+    def test_activate_rw_unattached_activating_retry(
+            self, mock_tapdisk, mock_nbd_link, mock_backend,
+            mock_phy, mock_attach,
+            mock_this_host, mock_sleep):
+        """
+        An 'activating' key with no host key that clears before the stale
+        threshold is another activate in progress, so retry and leave it.
+        """
+        mock_this_host.return_value = str(uuid.uuid4())
+
+        self.mock_session.xenapi.VDI.get_sm_config.return_value = {}
+        self.mock_session.xenapi.host.get_by_uuid.return_value = 'href1'
+        self.mock_session.xenapi.VDI.get_by_uuid.return_value = 'vref1'
+
+        self.mock_session.xenapi.VDI.add_to_sm_config.side_effect = [
+            XenAPI.Failure(['MAP_DUPLICATE_KEY', 'VDI', 'sm_config',
+                            'vref1', 'activating']),
+            None,
+            None
+        ]
+
+        self.vdi.activate(self.sr_uuid, self.vdi_uuid, True, {})
+
+        self.mock_session.xenapi.VDI.add_to_sm_config.assert_has_calls(
+            [mock.call('vref1', 'activating', 'True'),
+             mock.call('vref1', 'activating', 'True'),
+             mock.call('vref1', 'host_href1', "RW")])
+        self.mock_session.xenapi.VDI.remove_from_sm_config.assert_called_once_with(
+            'vref1', 'activating')
+
+    @mock.patch('blktap2.time.sleep', autospec=True)
+    @mock.patch('blktap2.util.get_this_host', autospec=True)
+    @mock.patch('blktap2.VDI._attach', autospec=True)
+    @mock.patch('blktap2.VDI.PhyLink', autospec=True)
+    @mock.patch('blktap2.VDI.BackendLink', autospec=True)
+    @mock.patch('blktap2.VDI.NBDLink', autospec=True)
+    @mock.patch('blktap2.Tapdisk')
+    def test_activate_rw_stale_activating_cleared(
+            self, mock_tapdisk, mock_nbd_link, mock_backend,
+            mock_phy, mock_attach,
+            mock_this_host, mock_sleep):
+        """
+        An 'activating' key with no host key that persists past the stale
+        threshold was left by an interrupted activate, so clear it and
+        activate.
+        """
+        mock_this_host.return_value = str(uuid.uuid4())
+
+        self.mock_session.xenapi.VDI.get_sm_config.return_value = {}
+        self.mock_session.xenapi.host.get_by_uuid.return_value = 'href1'
+        self.mock_session.xenapi.VDI.get_by_uuid.return_value = 'vref1'
+
+        duplicate = XenAPI.Failure(['MAP_DUPLICATE_KEY', 'VDI', 'sm_config',
+                                    'vref1', 'activating'])
+        self.mock_session.xenapi.VDI.add_to_sm_config.side_effect = \
+            [duplicate] * blktap2.VDI.STALE_ACTIVATING_RETRIES + [None, None]
+
+        self.vdi.activate(self.sr_uuid, self.vdi_uuid, True, {})
+
+        self.mock_session.xenapi.VDI.add_to_sm_config.assert_called_with(
+            'vref1', 'host_href1', "RW")
+        self.assertEqual(
+            [mock.call('vref1', 'activating')] * 2,
+            self.mock_session.xenapi.VDI.remove_from_sm_config.call_args_list)
+
+    @mock.patch('blktap2.util.fistpoint.activate', autospec=True)
+    @mock.patch('blktap2.time.sleep', autospec=True)
+    @mock.patch('blktap2.util.get_this_host', autospec=True)
+    @mock.patch('blktap2.Tapdisk')
+    def test_activate_add_tag_fistpoint_leaves_activating(
+            self, mock_tapdisk, mock_this_host, mock_sleep, mock_fist):
+        """
+        The blktap_activate_add_tag fistpoint, in exit mode, leaves the VDI
+        with 'activating' and no host key, as an interrupted activate does.
+        """
+        mock_this_host.return_value = str(uuid.uuid4())
+
+        self.mock_session.xenapi.VDI.get_sm_config.return_value = {}
+        self.mock_session.xenapi.host.get_by_uuid.return_value = 'href1'
+        self.mock_session.xenapi.VDI.get_by_uuid.return_value = 'vref1'
+        mock_fist.side_effect = xs_errors.XenError(
+            'FistPoint', opterr='blktap_activate_add_tag')
+
+        with self.assertRaises(xs_errors.SROSError):
+            self.vdi.activate(self.sr_uuid, self.vdi_uuid, True, {})
+
+        mock_fist.assert_called_once_with(
+            'blktap_activate_add_tag', self.sr_uuid)
+        self.mock_session.xenapi.VDI.add_to_sm_config.assert_called_once_with(
+            'vref1', 'activating', 'True')
+        self.mock_session.xenapi.VDI.remove_from_sm_config.assert_not_called()
 
     def test_setup_cache_not_allowed(self):
         params = {'vdi_allow_caching': 'false'}

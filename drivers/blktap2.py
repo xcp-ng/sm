@@ -1032,11 +1032,13 @@ class VDI(object):
     LOCK_CACHE_SETUP = "cachesetup"
 
     ATTACH_DETACH_RETRY_SECS = 120
+    STALE_ACTIVATING_RETRIES = 10
 
     def __init__(self, uuid, target, driver_info):
         self.target = self.TargetDriver(target, driver_info)
         self._vdi_uuid = uuid
         self._session = target.session
+        self._unattached_activating_seen = 0
         self.xenstore_data = scsiutil.update_XS_SCSIdata(uuid, scsiutil.gen_synthetic_page_data(uuid))
         self.__o_direct = None
         self.__o_direct_reason = None
@@ -1462,7 +1464,7 @@ class VDI(object):
             util.logException("BLKTAP2:call_pluginhandler %s" % e)
             return False
 
-    def _add_tag(self, vdi_uuid, writable):
+    def _add_tag(self, sr_uuid, vdi_uuid, writable):
         util.SMlog("Adding tag to: %s" % vdi_uuid)
         attach_mode = "RO"
         if writable:
@@ -1491,7 +1493,11 @@ class VDI(object):
             if e.details[0] == 'MAP_DUPLICATE_KEY' and not writable:
                 # Someone else is activating - a retry might succeed
                 return False
+            if e.details[0] == 'MAP_DUPLICATE_KEY' and \
+                    self._retry_unattached_activating(vdi_uuid, vdi_ref):
+                return False
             raise
+        util.fistpoint.activate("blktap_activate_add_tag", sr_uuid)
         host_key = "host_%s" % host_ref
         assert host_key not in sm_config
         self._session.xenapi.VDI.add_to_sm_config(vdi_ref, host_key,
@@ -1505,6 +1511,23 @@ class VDI(object):
                 vdi_ref, 'activating')
             return False
         util.SMlog("Activate lock succeeded")
+        return True
+
+    def _retry_unattached_activating(self, vdi_uuid, vdi_ref):
+        """
+        An 'activating' key with no host_* key is either another activate
+        between its two sm_config updates, which clears within moments, or
+        left by an interrupted activate, which never clears on its own.
+        """
+        sm_config = self._session.xenapi.VDI.get_sm_config(vdi_ref)
+        if util.attached_as(sm_config):
+            return False
+        self._unattached_activating_seen += 1
+        if self._unattached_activating_seen >= self.STALE_ACTIVATING_RETRIES:
+            util.SMlog("Clearing stale activating key from %s" % vdi_uuid)
+            self._session.xenapi.VDI.remove_from_sm_config(
+                vdi_ref, 'activating')
+            self._unattached_activating_seen = 0
         return True
 
     def _check_tag(self, vdi_uuid):
@@ -1630,7 +1653,7 @@ class VDI(object):
         #util.SMlog("VDI.activate %s" % vdi_uuid)
         refresh = False
         if self.tap_wanted():
-            if not self._add_tag(vdi_uuid, not options["rdonly"]):
+            if not self._add_tag(sr_uuid, vdi_uuid, not options["rdonly"]):
                 return False
             refresh = True
 
