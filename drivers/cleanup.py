@@ -3945,7 +3945,7 @@ class LinstorSR(SR):
 
     # Only gethostname() once, and if needed
     @classmethod
-    def node_name(cls):
+    def get_node_name(cls):
         if not hasattr(cls, '_node_name'):
             import socket
             cls._node_name = socket.gethostname()
@@ -3953,15 +3953,15 @@ class LinstorSR(SR):
 
     @staticmethod
     def is_opener_coalesce(opener):
-        return opener["process-name"].endswith("vhd-util") \
-            and "coalesce" in opener["cmdline"]
+        return opener["process-name"].endswith("vhd-util") and "coalesce" in opener["cmdline"]
 
     @staticmethod
     def _abort_gc_from_openers(uuid: str, is_vdi_uuid: bool, openers: "LinstorVolumeOpeners") -> bool:
-        if any(LinstorSR.is_opener_coalesce(opener) and hostname != LinstorSR.node_name()
-               for hostname, host_openers in openers.items()
-               for opener in host_openers.values()
-               ):
+        if any(
+            LinstorSR.is_opener_coalesce(opener) and hostname != LinstorSR.get_node_name()
+            for hostname, host_openers in openers.items()
+            for opener in host_openers.values()
+        ):
             with util.timeout(5), util.ApiSession("SMGC-coalescing") as session:
                 sr_uuid = util.get_sr_uuid_from_vdi_uuid(session, uuid) if is_vdi_uuid else uuid
                 util.SMlog(f"LINSTOR volume is coalescing on `{sr_uuid}`. We're going to interrupt the GC...")
