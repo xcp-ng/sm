@@ -148,6 +148,22 @@ class TestLVHDoHBASR(unittest.TestCase):
             mock.call('/sys/block/sdh/device/delete', 'w')],
             any_order=True)
 
+    def test_load_calls_parent_load_unbound(self):
+        """
+        CA-411988: load() must invoke the parent unbound rather than through
+        super(), which raises TypeError when SR.from_uuid() loads this module
+        dynamically
+        """
+        # Arrange
+        srcmd = self.create_sr_cmd("sr_attach")
+
+        # Act
+        sr = LVHDoHBASR.LVHDoHBASR(srcmd, self.sr_uuid)
+
+        # Assert
+        self.assertEqual(self.scsi_id, sr.SCSIid)
+        self.mock_lvhdsr.LVHDSR.load.assert_called_once_with(sr, self.sr_uuid)
+
     @mock.patch("builtins.open", new_callable=mock.mock_open())
     @mock.patch('LVHDoHBASR.glob.glob', autospec=True)
     def test_sr_delete_skips_nodes_with_no_sysfs_delete(
