@@ -12,6 +12,7 @@ import cowutil
 import lvmcowutil
 import LVMSR
 import lvutil
+import util
 import vhdutil
 
 from vditype import VdiType
@@ -992,3 +993,29 @@ class TestLVMVDI(unittest.TestCase, Stubs):
         self.assertIsNotNone(snap)
         xapi_session.xenapi.VDI.add_to_other_config.assert_called_once_with(
             vdi_ref, cleanup.VDI.DB_LEAFCLSC, cleanup.VDI.LEAFCLSC_DISABLED)
+
+    @mock.patch('LVMSR.lock.Lock', autospec=True)
+    @mock.patch('SR.XenAPI')
+    def test_reset_leaf_no_parent(self, mock_xenapi, mock_lock):
+        # Arrange
+        xapi_session = mock_xenapi.xapi_local.return_value
+        xapi_session.xenapi.VDI.get_sm_config.return_value = {'vdi_type': VdiType.VHD}
+        self.mock_sr_util.SMException = util.SMException
+
+        sr = self.create_LVMSR()
+        sr.srcmd.params = {'vdi_ref': 'test ref'}
+
+        vdi_uuid = str(uuid.uuid4())
+        vdi = sr.vdi(vdi_uuid)
+        vdi.cowutil = mock.MagicMock()
+        vdi.cowutil.hasParent.return_value = False
+
+        # Act
+        with self.assertRaises(util.SMException) as context:
+            vdi.reset_leaf(sr.uuid, vdi_uuid)
+
+        # Assert
+        self.assertEqual(
+            str(context.exception),
+            f"ERROR: VDI {vdi_uuid} has no parent, will not reset contents")
+        vdi.cowutil.killData.assert_not_called()
