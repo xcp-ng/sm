@@ -87,6 +87,17 @@ OPS_EXCLUSIVE = [
 # Log if snapshot pauses VM for more than this many seconds
 LONG_SNAPTIME = 60
 
+# A CBT log holds struct cbt_log_metadata (48 bytes on x86_64, see
+# blktap's cbt-util.h), then a bitmap of 1 bit per CBT block, sized
+# like blktap's bitmap_size()
+CBT_LOG_HEADER_SIZE = 48
+
+
+def calcCBTLogSize(virtual_size):
+    blocks = (virtual_size + CBT_BLOCK_SIZE - 1) // CBT_BLOCK_SIZE
+    return lvutil.calcSizeLV(CBT_LOG_HEADER_SIZE + (blocks + 7) // 8)
+
+
 class LVMSR(SR.SR):
     DRIVER_TYPE = 'lvhd'
 
@@ -1335,8 +1346,7 @@ class LVMSR(SR.SR):
 
     def ensureCBTSpace(self, virtual_size=0):
         # Ensure we have space for at least one LV
-        size = max(util.roundup(CBT_BLOCK_SIZE, virtual_size//CBT_BLOCK_SIZE), self.journaler.LV_SIZE)
-        self._ensureSpaceAvailable(size)
+        self._ensureSpaceAvailable(calcCBTLogSize(virtual_size))
 
 
 class LVMVDI(VDI.VDI):
@@ -1614,7 +1624,16 @@ class LVMVDI(VDI.VDI):
                 lvSizeNew = lvSizeOld
         assert(lvSizeNew >= lvSizeOld)
         spaceNeeded = lvSizeNew - lvSizeOld
-        self.sr._ensureSpaceAvailable(spaceNeeded)
+
+        # resize_cbt() and tapdisk need room for the new bitmap
+        logGrowth = 0
+        if self._get_blocktracking_status():
+            cbtLog = self._get_cbt_logname(self.uuid)
+            logSize = calcCBTLogSize(size)
+            logGrowth = max(0, logSize - self.sr.lvmCache.getSize(cbtLog))
+        self.sr._ensureSpaceAvailable(spaceNeeded + logGrowth)
+        if logGrowth:
+            self.sr.lvmCache.setSize(cbtLog, logSize)
 
         oldSize = self.size
         if not VdiType.isCowImage(self.vdi_type):
@@ -2329,10 +2348,7 @@ class LVMVDI(VDI.VDI):
     @override
     def _create_cbt_log(self) -> str:
         logname = self._get_cbt_logname(self.uuid)
-        logsize = max(util.roundup(CBT_BLOCK_SIZE, self.size//CBT_BLOCK_SIZE), self.sr.journaler.LV_SIZE)
-        # We choose 4MiB as the minimum for the log size to maintain the old behavior and compute the correct amount
-        # if we need a bigger LV for the CBT (can happen with big QCOW2)
-        self.sr.lvmCache.create(logname, logsize, CBTLOG_TAG)
+        self.sr.lvmCache.create(logname, calcCBTLogSize(self.size), CBTLOG_TAG)
         logpath = super(LVMVDI, self)._create_cbt_log()
         self.sr.lvmCache.deactivateNoRefcount(logname)
         return logpath

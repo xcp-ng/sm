@@ -18,6 +18,7 @@ import vhdutil
 from vditype import VdiType
 
 import testlib
+import xs_errors
 
 PV_FOR_VG_DATA = "/dev/mapper/3600a098038314650465d523777417142"
 
@@ -698,6 +699,7 @@ class TestLVMVDI(unittest.TestCase, Stubs):
 
         lvutil_patcher = mock.patch('LVMSR.lvutil', autospec=True)
         self.mock_lvutil = lvutil_patcher.start()
+        self.mock_lvutil.calcSizeLV.return_value = 4 * 1024 * 1024
         vdi_util_patcher = mock.patch('VDI.util', autospec=True)
         self.mock_vdi_util = vdi_util_patcher.start()
         sr_util_patcher = mock.patch('LVMSR.util')
@@ -1019,3 +1021,114 @@ class TestLVMVDI(unittest.TestCase, Stubs):
             str(context.exception),
             f"ERROR: VDI {vdi_uuid} has no parent, will not reset contents")
         vdi.cowutil.killData.assert_not_called()
+
+
+GiB = 1024 * 1024 * 1024
+MiB = 1024 * 1024
+
+
+class TestCBTLogSize(unittest.TestCase):
+    def test_sizes(self):
+        sr = mock.MagicMock()
+        for size, log_size in [
+                (0, 4 * MiB),
+                (1 * GiB, 4 * MiB),
+                # Biggest VHD: 4080 KiB of bitmap + header
+                (2040 * GiB, 4 * MiB),
+                # 4 MiB of bitmap, the header doesn't fit in 4 MiB
+                (2048 * GiB, 8 * MiB),
+                # One block more than a full 8 MiB log
+                ((8 * MiB - 48) * 8 * 64 * 1024 + 1, 12 * MiB),
+                (3 * 1024 * GiB, 8 * MiB),
+                (16 * 1024 * GiB, 36 * MiB),
+                (64 * 1024 * GiB, 132 * MiB)]:
+            self.assertEqual(LVMSR.calcCBTLogSize(size), log_size, size)
+            LVMSR.LVMSR.ensureCBTSpace(sr, size)
+            sr._ensureSpaceAvailable.assert_called_with(log_size)
+
+
+class TestLVMVDIResize(unittest.TestCase):
+    @override
+    def setUp(self):
+        self.addCleanup(mock.patch.stopall)
+        self.mock_util = mock.patch('LVMSR.util').start()
+        mock.patch('VDI.util', self.mock_util).start()
+        self.mock_resize_cbt = mock.patch('VDI.VDI.resize_cbt').start()
+        mock.patch('VDI.VDI.get_params', autospec=True, return_value='params').start()
+
+    def create_vdi(self, vdi_type=VdiType.VHD, provision='thick'):
+        vdi = LVMSR.LVMVDI.__new__(LVMSR.LVMVDI)
+        vdi.sr = mock.MagicMock()
+        vdi.sr.is_shared.return_value = False
+        vdi.sr.provision = provision
+        vdi.sr.uuid = 'some SR UUID'
+        vdi.sr.srcmd.params = {'vdi_ref': 'vdi ref'}
+        vdi.sr.lvmCache.getSize.return_value = 12 * GiB
+        vdi.session = mock.MagicMock()
+        vdi.uuid = 'some VDI UUID'
+        vdi.vdi_type = vdi_type
+        vdi.lvname = 'VHD-some VDI UUID'
+        vdi.path = '/dev/VG_XenStorage-some SR UUID/VHD-some VDI UUID'
+        vdi.hidden = False
+        vdi.size = 10 * GiB
+        # Fully inflated thin VDI or thick VDI.
+        vdi.utilisation = 10 * GiB + 8 * MiB
+        vdi.cowutil = mock.MagicMock()
+        vdi.cowutil.validateAndRoundImageSize.side_effect = lambda size: size
+        vdi.cowutil.getSizeVirt.return_value = 12 * GiB
+        vdi.cowutil.getParentChain.return_value = {vdi.uuid: vdi.lvname, 'parent': 'parent LV'}
+        vdi.lvmcowutil = mock.MagicMock()
+        vdi.lvmcowutil.calcVolumeSize.side_effect = lambda size: size + 8 * MiB
+        vdi._loadThis = mock.MagicMock()
+        vdi._get_blocktracking_status = mock.MagicMock(return_value=False)
+        return vdi
+
+    def enable_cbt(self, vdi, log_size=4 * MiB):
+        vdi._get_blocktracking_status.return_value = True
+        cbt_log = vdi.uuid + '.cbtlog'
+        sizes = {vdi.lvname: 12 * GiB, cbt_log: log_size}
+        vdi.sr.lvmCache.getSize.side_effect = lambda name: sizes[name]
+        return cbt_log
+
+    def test_resize_detached_cbt_log_grown(self):
+        vdi = self.create_vdi()
+        cbt_log = self.enable_cbt(vdi)
+        new_size = 3 * 1024 * GiB
+        vdi.cowutil.getSizeVirt.return_value = new_size
+
+        manager = mock.Mock()
+        manager.attach_mock(vdi.sr.lvmCache.setSize, 'setSize')
+        manager.attach_mock(self.mock_resize_cbt, 'resize_cbt')
+
+        vdi.resize(vdi.sr.uuid, vdi.uuid, new_size)
+
+        # The bitmap of 3 TiB (6 MiB) doesn't fit in 4 MiB: the log must
+        # hold it before resize_cbt writes it.
+        self.assertEqual(manager.mock_calls, [
+            mock.call.setSize(cbt_log, 8 * MiB),
+            mock.call.resize_cbt(vdi.sr.uuid, vdi.uuid, new_size)])
+
+    def test_resize_cbt_log_big_enough(self):
+        vdi = self.create_vdi()
+        cbt_log = self.enable_cbt(vdi)
+        new_size = 300 * GiB
+        vdi.cowutil.getSizeVirt.return_value = new_size
+
+        # The bitmap of 300 GiB (600 KiB) fits in 4 MiB
+        vdi.resize(vdi.sr.uuid, vdi.uuid, new_size)
+
+        self.assertNotIn(mock.call(cbt_log, mock.ANY), vdi.sr.lvmCache.setSize.call_args_list)
+
+    def test_resize_space_check_counts_cbt_log(self):
+        vdi = self.create_vdi()
+        self.enable_cbt(vdi)
+        new_size = 3 * 1024 * GiB
+        vdi.sr._ensureSpaceAvailable.side_effect = xs_errors.XenError('SRNoSpace')
+
+        with self.assertRaises(xs_errors.SROSError):
+            vdi.resize(vdi.sr.uuid, vdi.uuid, new_size)
+
+        # The VDI LV grows by 3 TiB - 10 GiB, the CBT log from 4 to 8 MiB
+        vdi.sr._ensureSpaceAvailable.assert_called_once_with(
+            new_size - 10 * GiB + 4 * MiB)
+        vdi.sr.lvmCache.setSize.assert_not_called()
