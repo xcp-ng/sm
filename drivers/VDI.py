@@ -16,7 +16,7 @@
 # VDI: Base class for virtual disk instances
 #
 
-from sm_typing import Dict, Optional
+from sm_typing import Dict, List, Optional
 
 import cleanup
 import SR
@@ -28,6 +28,7 @@ import os
 import base64
 from constants import CBTLOG_TAG
 from bitarray import bitarray
+from contextlib import contextmanager
 from vditype import VdiType
 import uuid
 from constants import CBT_BLOCK_SIZE
@@ -37,6 +38,13 @@ SM_CONFIG_PASS_THROUGH_FIELDS = ["base_mirror", "key_hash"]
 SNAPSHOT_SINGLE = 1  # true snapshot: 1 leaf, 1 read-only parent
 SNAPSHOT_DOUBLE = 2  # regular snapshot/clone that creates 2 leaves
 SNAPSHOT_INTERNAL = 3  # SNAPSHOT_SINGLE but don't update SR's virtual allocation
+
+
+def keep_paused(error):
+    """Mark an error after which VDI._paused_for_resize() must not unpause:
+    the tapdisks would reopen a damaged image."""
+    error.keep_paused = True
+    return error
 
 
 class VDI(object):
@@ -268,6 +276,77 @@ class VDI(object):
             alert_str = ("Resizing of CBT metadata for disk %s failed."
                          % vdi_uuid)
             self._disable_cbt_on_error(alert_name, alert_str)
+
+    def _get_hosts_to_pause_for_resize(self, sr_uuid, vdi_uuid) -> List[str]:
+        """Return the hosts where the VDI is attached, once checked that it
+        can be resized there."""
+        attached = list(util.get_hosts_attached_on(self.session, [vdi_uuid]))
+        if not attached:
+            return attached
+
+        migration = util.get_vdi_migration(self.session, vdi_uuid)
+        if migration:
+            raise xs_errors.XenError('VDIResize', opterr='%s in progress' % migration)
+
+        vdi_ref = self.session.xenapi.VDI.get_by_uuid(vdi_uuid)
+        if self.session.xenapi.VDI.get_sm_config(vdi_ref).get('caching') == 'true':
+            # The guest uses an IntelliCache image, which keeps the old size
+            raise xs_errors.XenError('VDIResize', opterr='VDI uses IntelliCache')
+
+        import blktap2  # blktap2 imports this module
+        unsupported = blktap2.VDI.tap_check_resize(self.session, sr_uuid, vdi_uuid, attached)
+        if unsupported:
+            reasons = ['on %s, %s' % (self.session.xenapi.host.get_name_label(h), why)
+                       for h, why in unsupported.items()]
+            raise xs_errors.XenError(
+                'VDIResize', opterr='no live resize of this VDI: %s' % '; '.join(reasons))
+        return attached
+
+    @contextmanager
+    def _paused_for_resize(self, sr_uuid, vdi_uuid, attached):
+        """Pause the VDI on the hosts where it is attached. On unpause, the
+        tapdisks reopen the image and the guests are told about the new
+        size."""
+        if not attached:
+            yield
+            return
+
+        import blktap2  # blktap2 imports this module
+        if not blktap2.VDI.tap_pause(self.session, sr_uuid, vdi_uuid):
+            raise xs_errors.XenError('VDIUnavailable', opterr='failed to pause the VDI')
+
+        old_size = self.size
+        error = None
+        try:
+            # Once paused, the VDI can't be attached on more hosts, but it may
+            # have been since the check: those hosts weren't checked.
+            if set(util.get_hosts_attached_on(self.session, [vdi_uuid])) - set(attached):
+                raise xs_errors.XenError(
+                    'VDIResize', opterr='VDI attached on another host meanwhile, retry')
+            yield
+        except BaseException as e:
+            if getattr(e, 'keep_paused', False):
+                # Don't let the tapdisks reopen the image
+                raise
+            error = e
+
+        resized = self.size != old_size
+        if not blktap2.VDI.tap_unpause(self.session, sr_uuid, vdi_uuid, resize=resized):
+            opterr = 'VDI paused on a host where it failed to unpause'
+            if resized:
+                opterr = 'VDI resized to %d bytes, but still paused on a host ' \
+                    'where it failed to unpause' % self.size
+            if error is not None:
+                opterr += ', after an error: %s' % error
+            raise xs_errors.XenError('VDIUnavailable', opterr=opterr) from error
+
+        if resized and isinstance(error, Exception):
+            # The caller must know that the size changed anyway
+            raise xs_errors.XenError(
+                'VDIResize', opterr='VDI resized to %d bytes, then failed: %s'
+                % (self.size, error)) from error
+        if error is not None:
+            raise error
 
     def delete(self, sr_uuid, vdi_uuid, data_only=False) -> None:
         """Delete this VDI.

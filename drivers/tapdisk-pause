@@ -19,6 +19,7 @@
 
 import os
 import sys
+import time
 import XenAPIPlugin
 sys.path.append("/opt/xensource/sm/")
 import blktap2, util
@@ -41,6 +42,8 @@ except ImportError:
 
 TAPDEV_BACKPATH_PFX = "/dev/sm/backend"
 TAPDEV_PHYPATH_PFX = "/dev/sm/phy"
+# Seconds to wait for tapback to publish the new size of a resized VDI
+RESIZE_NOTIFY_TIMEOUT = 5
 
 
 def locking(excType, override=True):
@@ -92,6 +95,10 @@ def tapUnpause(session, args):
     tap = Tapdisk(session, args)
     return tap.Unpause()
 
+def tapCheckResize(session, args):
+    tap = Tapdisk(session, args)
+    return tap.CheckResize()
+
 def tapRefresh(session, args):
     tap = Tapdisk(session, args)
     if tap.Pause() != "True":
@@ -120,6 +127,7 @@ class Tapdisk:
         self.activate_parents = False
         if args.get("activate_parents") == "true":
             self.activate_parents = True
+        self.resize = args.get("resize") == "true"
 
     def _pathRefresh(self):
         # LVM rename check
@@ -257,10 +265,86 @@ class Tapdisk:
         util.SMlog("Calling tap unpause with minor %d" % self.minor)
         tapdisk = blktap2.Tapdisk.from_minor(self.minor)
         tapdisk.unpause(self.vdi_type, self.realpath, self.secondary, self.cbtlog)
+
+        if self.resize:
+            # Best effort: the tapdisk is unpaused anyway
+            try:
+                self._notifyResize()
+            except Exception as e:
+                util.SMlog("Failed to notify the resize of %s: %s" % (self.path, e))
         return str(True)
+
+    def CheckResize(self):
+        """Tell whether the tapdisk and tapbacks of the VDI can take a live
+        resize: "True", or why not. They keep running their old binary after
+        a blktap upgrade, so ask the running processes."""
+        if not os.path.exists(self.path):
+            util.SMlog("No %s: nothing to resize" % self.path)
+            return str(True)
+        self.major, self.minor = _getDevMajor_minor(self.path)
+        if self.major != blktap2.Tapdisk.major():
+            util.SMlog("Non-tap major number: %d" % self.major)
+            return "it is not used through a tapdisk"
+        tapdisk = blktap2.Tapdisk.from_minor(self.minor)
+        if "online-resize" not in tapdisk.stats().get("features", []):
+            util.SMlog("%s can't take a live resize" % tapdisk)
+            return "its tapdisk started before the blktap upgrade, restart its VM"
+        xs = _xenstore()
+        if any(self._backends(xs, "vbd")):
+            # blkback doesn't tell its guest about the new size
+            util.SMlog("%s is used through blkback" % self.path)
+            return "a guest uses it through blkback, which can't take a live resize"
+        for path in self._backends(xs):
+            if xs.read("", path + "/feature-online-resize") != b"1":
+                util.SMlog("The tapback of %s can't take a live resize" % path)
+                return "its tapback started before the blktap upgrade, restart its VM"
+        return str(True)
+
+    def _backends(self, xs, backend="vbd3"):
+        # The back-ends of the tapdisk
+        device = ("%x:%x" % (self.major, self.minor)).encode()
+        for domid in xs.ls("", "backend/%s" % backend) or []:
+            for devid in xs.ls("", "backend/%s/%s" % (backend, domid)) or []:
+                path = "backend/%s/%s/%s" % (backend, domid, devid)
+                # xs.read() returns bytes
+                if xs.read("", path + "/physical-device") == device:
+                    yield path
+
+    def _notifyResize(self):
+        # Ask tapback to notify the guests of the new size of the VDI.
+        xs = _xenstore()
+        paths = list(self._backends(xs))
+        if not paths:
+            util.SMlog("No vbd3 back-end uses %s" % self.path)
+        # tapback writes the new sectors only for a connected front-end
+        # (state 4), the others get the new size when they connect.
+        sectors = {path: xs.read("", path + "/sectors") for path in paths
+                   if xs.read("", path + "/state") == b"4"}
+        for path in paths:
+            util.SMlog("Notifying resize of %s" % path)
+            xs.write("", path + "/online-resize", "1")
+        self._waitResizeNotified(xs, sectors)
+
+    @staticmethod
+    def _waitResizeNotified(xs, sectors):
+        for _ in range(RESIZE_NOTIFY_TIMEOUT * 10):
+            sectors = {path: old for path, old in sectors.items()
+                       if xs.read("", path + "/sectors") == old}
+            if not sectors:
+                return
+            time.sleep(0.1)
+        for path in sectors:
+            util.SMlog("Warning: the guest of %s may not see the new size, "
+                       "see tapback.log" % path)
+
+
+def _xenstore():
+    import xen.lowlevel.xs  # pylint: disable=import-error
+    return xen.lowlevel.xs.xs()
 
 
 if __name__ == "__main__":
     XenAPIPlugin.dispatch({"pause": tapPause,
                            "unpause": tapUnpause,
+                           "check_resize": tapCheckResize,
                            "refresh": tapRefresh})

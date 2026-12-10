@@ -1048,13 +1048,27 @@ class TestCBTLogSize(unittest.TestCase):
 
 
 class TestLVMVDIResize(unittest.TestCase):
+    HOST_REF = 'OpaqueRef:host'
+
     @override
     def setUp(self):
         self.addCleanup(mock.patch.stopall)
         self.mock_util = mock.patch('LVMSR.util').start()
         mock.patch('VDI.util', self.mock_util).start()
+        self.mock_check = mock.patch('LVMSR.RefCounter.checkLocked').start()
         self.mock_resize_cbt = mock.patch('VDI.VDI.resize_cbt').start()
         mock.patch('VDI.VDI.get_params', autospec=True, return_value='params').start()
+        self.mock_check_resize = mock.patch('blktap2.VDI.tap_check_resize',
+                                            return_value={}).start()
+        self.mock_pause = mock.patch('blktap2.VDI.tap_pause', return_value=True).start()
+        self.mock_unpause = mock.patch('blktap2.VDI.tap_unpause', return_value=True).start()
+
+        self.mock_util.roundup.side_effect = lambda inc, size: -(-size // inc) * inc
+        self.mock_util.get_vdi_migration.return_value = None
+        self.attach_on()
+
+    def attach_on(self, *hosts):
+        self.mock_util.get_hosts_attached_on.return_value = list(hosts)
 
     def create_vdi(self, vdi_type=VdiType.VHD, provision='thick'):
         vdi = LVMSR.LVMVDI.__new__(LVMSR.LVMVDI)
@@ -1089,6 +1103,28 @@ class TestLVMVDIResize(unittest.TestCase):
         sizes = {vdi.lvname: 12 * GiB, cbt_log: log_size}
         vdi.sr.lvmCache.getSize.side_effect = lambda name: sizes[name]
         return cbt_log
+
+    def test_resize_detached_thin_stays_deflated(self):
+        vdi = self.create_vdi(provision='thin')
+
+        self.assertEqual(vdi.resize(vdi.sr.uuid, vdi.uuid, 12 * GiB), 'params')
+
+        self.mock_util.get_vdi_migration.assert_not_called()
+        self.mock_check_resize.assert_not_called()
+        self.mock_pause.assert_not_called()
+        vdi.lvmcowutil.inflate.assert_not_called()
+        vdi.cowutil.setSizeVirtFast.assert_called_once_with(vdi.path, 12 * GiB)
+
+    def test_resize_detached_qcow2_activates_chain(self):
+        self.mock_check.return_value = (0, 0)
+        vdi = self.create_vdi(vdi_type=VdiType.QCOW2)
+
+        vdi.resize(vdi.sr.uuid, vdi.uuid, 12 * GiB)
+
+        # Temporary activations, undone by SR.cleanup()
+        self.assertEqual(vdi.sr.lvActivator.mock_calls, [
+            mock.call.activate(vdi.uuid, vdi.lvname, True, False),
+            mock.call.activate('parent', 'parent LV', False, False)])
 
     def test_resize_detached_cbt_log_grown(self):
         vdi = self.create_vdi()
@@ -1132,3 +1168,108 @@ class TestLVMVDIResize(unittest.TestCase):
         vdi.sr._ensureSpaceAvailable.assert_called_once_with(
             new_size - 10 * GiB + 4 * MiB)
         vdi.sr.lvmCache.setSize.assert_not_called()
+
+    def test_resize_attached_thin(self):
+        self.attach_on(self.HOST_REF)
+        vdi = self.create_vdi(provision='thin')
+
+        manager = mock.Mock()
+        manager.attach_mock(self.mock_check_resize, 'check')
+        manager.attach_mock(self.mock_pause, 'pause')
+        manager.attach_mock(vdi.lvmcowutil.inflate, 'inflate')
+        manager.attach_mock(vdi.cowutil.setSizeVirtFast, 'setSizeVirtFast')
+        manager.attach_mock(vdi.session.xenapi.VDI.set_virtual_size, 'set_virtual_size')
+        manager.attach_mock(self.mock_resize_cbt, 'resize_cbt')
+        manager.attach_mock(self.mock_unpause, 'unpause')
+
+        vdi.resize(vdi.sr.uuid, vdi.uuid, 12 * GiB)
+
+        # The VDI stays inflated
+        self.assertEqual(
+            [c[0] for c in manager.mock_calls],
+            ['check', 'pause', 'inflate', 'setSizeVirtFast', 'set_virtual_size',
+             'resize_cbt', 'unpause'])
+        vdi.lvmcowutil.inflate.assert_called_once_with(
+            vdi.sr.journaler, vdi.sr.uuid, vdi.uuid, VdiType.VHD, 12 * GiB + 8 * MiB)
+        self.mock_unpause.assert_called_once_with(
+            vdi.session, vdi.sr.uuid, vdi.uuid, resize=True)
+
+    def test_resize_attached_raw(self):
+        self.attach_on(self.HOST_REF)
+        vdi = self.create_vdi(vdi_type=VdiType.RAW)
+
+        vdi.resize(vdi.sr.uuid, vdi.uuid, 12 * GiB)
+
+        vdi.sr.lvmCache.setSize.assert_called_once_with(vdi.lvname, 12 * GiB)
+        self.mock_unpause.assert_called_once_with(
+            vdi.session, vdi.sr.uuid, vdi.uuid, resize=True)
+
+    def test_resize_attached_on_shared_sr(self):
+        self.attach_on(self.HOST_REF)
+        vdi = self.create_vdi()
+        vdi.sr.is_shared.return_value = True
+
+        with self.assertRaises(xs_errors.SROSError) as e:
+            vdi.resize(vdi.sr.uuid, vdi.uuid, 12 * GiB)
+
+        self.assertEqual(e.exception.errno, 110)  # VDIResize
+        self.assertIn('shared SR', str(e.exception))
+        self.mock_check_resize.assert_not_called()
+        self.mock_pause.assert_not_called()
+        vdi.lvmcowutil.inflate.assert_not_called()
+        vdi.cowutil.setSizeVirtFast.assert_not_called()
+
+    def test_resize_detached_on_shared_sr(self):
+        vdi = self.create_vdi()
+        vdi.sr.is_shared.return_value = True
+
+        vdi.resize(vdi.sr.uuid, vdi.uuid, 12 * GiB)
+
+        vdi.cowutil.setSizeVirtFast.assert_called_once_with(vdi.path, 12 * GiB)
+
+    def test_resize_attached_qcow2_keeps_chain_active(self):
+        self.attach_on(self.HOST_REF)
+        self.mock_check.return_value = (0, 1)
+        vdi = self.create_vdi(vdi_type=VdiType.QCOW2)
+
+        vdi.resize(vdi.sr.uuid, vdi.uuid, 12 * GiB)
+
+        # Nothing that SR.cleanup() would deactivate under the tapdisk
+        self.assertEqual(vdi.sr.lvActivator.mock_calls, [])
+        vdi.cowutil.setSizeVirtFast.assert_called_once_with(vdi.path, 12 * GiB)
+
+    def test_resize_attached_old_blktap(self):
+        self.attach_on(self.HOST_REF)
+        self.mock_check_resize.return_value = {self.HOST_REF: 'its tapdisk is too old'}
+        vdi = self.create_vdi()
+        vdi.session.xenapi.host.get_name_label.return_value = 'host1'
+        self.enable_cbt(vdi)
+
+        with self.assertRaises(xs_errors.SROSError) as e:
+            vdi.resize(vdi.sr.uuid, vdi.uuid, 3 * 1024 * GiB)
+
+        # Refused before anything changed
+        self.assertEqual(e.exception.errno, 110)  # VDIResize
+        self.assertIn('on host1, its tapdisk is too old', str(e.exception))
+        self.mock_check_resize.assert_called_once_with(
+            vdi.session, vdi.sr.uuid, vdi.uuid, [self.HOST_REF])
+        self.mock_pause.assert_not_called()
+        vdi.sr.lvmCache.setSize.assert_not_called()
+        vdi.cowutil.setSizeVirtFast.assert_not_called()
+
+    def test_resize_attached_cbt_log_grown_before_pause(self):
+        self.attach_on(self.HOST_REF)
+        vdi = self.create_vdi()
+        cbt_log = self.enable_cbt(vdi)
+        new_size = 3 * 1024 * GiB
+        vdi.cowutil.getSizeVirt.return_value = new_size
+
+        manager = mock.Mock()
+        manager.attach_mock(vdi.sr.lvmCache.setSize, 'setSize')
+        manager.attach_mock(self.mock_pause, 'pause')
+
+        vdi.resize(vdi.sr.uuid, vdi.uuid, new_size)
+
+        self.assertEqual(manager.mock_calls[:2], [
+            mock.call.setSize(cbt_log, 8 * MiB),
+            mock.call.pause(vdi.session, vdi.sr.uuid, vdi.uuid)])

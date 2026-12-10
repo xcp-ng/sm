@@ -43,7 +43,7 @@ from constants import CBTLOG_TAG
 geneology: Dict[str, List[str]] = {}
 CAPABILITIES = ["SR_PROBE", "SR_UPDATE", \
                 "VDI_CREATE", "VDI_DELETE", "VDI_ATTACH", "VDI_DETACH", \
-                "VDI_CLONE", "VDI_SNAPSHOT", "VDI_RESIZE", "VDI_MIRROR",
+                "VDI_CLONE", "VDI_SNAPSHOT", "VDI_RESIZE", "VDI_RESIZE_ONLINE", "VDI_MIRROR",
                 "VDI_GENERATE_CONFIG", "ATOMIC_PAUSE", "VDI_CONFIG_CBT",
                 "VDI_ACTIVATE", "VDI_DEACTIVATE", "THIN_PROVISIONING"]
 
@@ -698,41 +698,44 @@ class FileVDI(VDI.VDI):
                     '(current size: %d, new size: %d)' % (self.size, size))
             raise xs_errors.XenError('VDISize', opterr='shrinking not allowed')
 
-        if size == self.size:
-            return VDI.VDI.get_params(self)
-
         # We already checked it is a cow image.
         size = self.cowutil.validateAndRoundImageSize(int(size))
 
-        jFile = os.path.join(self.sr.path, JOURNAL_FILE_PREFIX + self.uuid)
-        try:
-            self.cowutil.setSizeVirt(self.path, size, jFile)
-        except:
-            # Revert the operation
+        if size == self.size:
+            return VDI.VDI.get_params(self)
+
+        attached = self._get_hosts_to_pause_for_resize(sr_uuid, vdi_uuid)
+        with self._paused_for_resize(sr_uuid, vdi_uuid, attached):
+            jFile = os.path.join(self.sr.path, JOURNAL_FILE_PREFIX + self.uuid)
             try:
-                self.cowutil.revert(self.path, jFile)
-            except Exception as e:
-                util.SMlog("Failed to revert the resize of %s: %s" % (self.path, e))
-                # Without journal, vhd-util already reverted the resize.
-                # If we can't tell, assume the journal is there.
+                self.cowutil.setSizeVirt(self.path, size, jFile)
+            except:
+                # Revert the operation
                 try:
-                    journal = util.ioretry(lambda: util.pathexists(jFile))
-                except Exception:
-                    journal = True
-                if journal:
-                    raise xs_errors.XenError(
-                        'VDIUnavailable', opterr='resize failed, then its revert: '
-                        'the image may be damaged, its journal is %s' % jFile)
-            raise xs_errors.XenError('VDISize', opterr='resize operation failed')
+                    self.cowutil.revert(self.path, jFile)
+                except Exception as e:
+                    util.SMlog("Failed to revert the resize of %s: %s" % (self.path, e))
+                    # Without journal, vhd-util already reverted the resize.
+                    # If we can't tell, assume the journal is there.
+                    try:
+                        journal = util.ioretry(lambda: util.pathexists(jFile))
+                    except Exception:
+                        journal = True
+                    if journal:
+                        raise VDI.keep_paused(xs_errors.XenError(
+                            'VDIUnavailable', opterr='resize failed, then its revert: '
+                            'the image may be damaged, its journal is %s, '
+                            'the VDI stays paused' % jFile))
+                raise xs_errors.XenError('VDISize', opterr='resize operation failed')
 
-        old_size = self.size
-        self.size = self.cowutil.getSizeVirt(self.path)
-        st = util.ioretry(lambda: os.stat(self.path))
-        self.utilisation = int(st.st_size)
+            old_size = self.size
+            self.size = self.cowutil.getSizeVirt(self.path)
+            st = util.ioretry(lambda: os.stat(self.path))
+            self.utilisation = int(st.st_size)
 
-        self._db_update()
-        self.sr._update(self.sr.uuid, self.size - old_size)
-        super(FileVDI, self).resize_cbt(self.sr.uuid, self.uuid, self.size)
+            self._db_update()
+            self.sr._update(self.sr.uuid, self.size - old_size)
+            super(FileVDI, self).resize_cbt(self.sr.uuid, self.uuid, self.size)
         return VDI.VDI.get_params(self)
 
     @override

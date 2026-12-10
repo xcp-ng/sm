@@ -536,6 +536,95 @@ hidden: 0
         self.assertEqual(e.exception.errno, 46)  # VDIUnavailable
         self.assertIn('may be damaged', str(e.exception))
 
+    def test_resize_rounded_to_current_size(self):
+        vdi = self.create_resize_vdi()
+        # The request rounds to the current size: nothing to do
+        vdi.cowutil.validateAndRoundImageSize.side_effect = lambda size: vdi.size
+
+        vdi.resize('some SR UUID', vdi.uuid, vdi.size + 1)
+
+        vdi.cowutil.setSizeVirt.assert_not_called()
+
+    def mock_online(self, attached=True):
+        """Patch what an online resize calls, return the pause mock."""
+        patches = {
+            'attached': mock.patch('FileSR.util.get_hosts_attached_on', autospec=True,
+                                   return_value=['host ref'] if attached else []),
+            'check': mock.patch('blktap2.VDI.tap_check_resize', return_value={}),
+            'pause': mock.patch('blktap2.VDI.tap_pause', return_value=True),
+            'unpause': mock.patch('blktap2.VDI.tap_unpause', return_value=True),
+            'resize_cbt': mock.patch('VDI.VDI.resize_cbt'),
+        }
+        mocks = {}
+        for name, patcher in patches.items():
+            mocks[name] = patcher.start()
+            self.addCleanup(patcher.stop)
+        return mocks
+
+    def test_resize_detached(self):
+        mocks = self.mock_online(attached=False)
+        vdi = self.create_resize_vdi()
+
+        vdi.resize('some SR UUID', vdi.uuid, 12 * 1024 * 1024 * 1024)
+
+        mocks['check'].assert_not_called()
+        mocks['pause'].assert_not_called()
+        self.assertEqual(vdi.size, 12 * 1024 * 1024 * 1024)
+
+    def test_resize_attached(self):
+        mocks = self.mock_online()
+        vdi = self.create_resize_vdi()
+
+        manager = mock.Mock()
+        manager.attach_mock(mocks['check'], 'check')
+        manager.attach_mock(mocks['pause'], 'pause')
+        manager.attach_mock(vdi.cowutil.setSizeVirt, 'setSizeVirt')
+        manager.attach_mock(mocks['resize_cbt'], 'resize_cbt')
+        manager.attach_mock(mocks['unpause'], 'unpause')
+
+        vdi.resize('some SR UUID', vdi.uuid, 12 * 1024 * 1024 * 1024)
+
+        # resize_cbt() writes the new bitmap size before tapdisk reopens it
+        self.assertEqual(
+            [c[0] for c in manager.mock_calls],
+            ['check', 'pause', 'setSizeVirt', 'resize_cbt', 'unpause'])
+        mocks['check'].assert_called_once_with(
+            vdi.session, 'some SR UUID', vdi.uuid, ['host ref'])
+        mocks['unpause'].assert_called_once_with(
+            vdi.session, 'some SR UUID', vdi.uuid, resize=True)
+
+    @mock.patch('FileSR.util.pathexists', autospec=True, return_value=True)
+    def test_resize_attached_revert_failure_stays_paused(self, mock_exists):
+        mocks = self.mock_online()
+        vdi = self.create_resize_vdi()
+        vdi.cowutil.setSizeVirt.side_effect = util.CommandException(1)
+        vdi.cowutil.revert.side_effect = util.CommandException(2)
+
+        with self.assertRaises(xs_errors.SROSError) as e:
+            vdi.resize('some SR UUID', vdi.uuid, 12 * 1024 * 1024 * 1024)
+
+        # The tapdisks must not reopen a damaged image
+        self.assertEqual(e.exception.errno, 46)  # VDIUnavailable
+        self.assertIn('may be damaged', str(e.exception))
+        self.assertIn('the VDI stays paused', str(e.exception))
+        mocks['unpause'].assert_not_called()
+
+    @mock.patch('FileSR.util.time.sleep', autospec=True)
+    @mock.patch('FileSR.util.pathexists', autospec=True,
+                side_effect=util.CommandException(errno.EIO))
+    def test_resize_attached_journal_unknown_stays_paused(self, mock_exists, mock_sleep):
+        mocks = self.mock_online()
+        vdi = self.create_resize_vdi()
+        vdi.cowutil.setSizeVirt.side_effect = util.CommandException(1)
+        vdi.cowutil.revert.side_effect = util.CommandException(2)
+
+        with self.assertRaises(xs_errors.SROSError) as e:
+            vdi.resize('some SR UUID', vdi.uuid, 12 * 1024 * 1024 * 1024)
+
+        # The journal may be there: don't reopen the image
+        self.assertIn('the VDI stays paused', str(e.exception))
+        mocks['unpause'].assert_not_called()
+
 
 class FakeSharedFileSR(FileSR.SharedFileSR):
     """

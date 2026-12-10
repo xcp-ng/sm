@@ -1561,9 +1561,52 @@ class TestTapUnpause(unittest.TestCase):
         self.mock_handler.side_effect = lambda session, host, *args, **kwargs: \
             host != 'OpaqueRef:b'
 
-        self.assertFalse(blktap2.VDI.tap_unpause(self.session, 'sr', 'vdi'))
+        self.assertFalse(blktap2.VDI.tap_unpause(self.session, 'sr', 'vdi', resize=True))
 
         self.assertEqual([c[0][1] for c in self.mock_handler.call_args_list],
                          ['OpaqueRef:a', 'OpaqueRef:b', 'OpaqueRef:c'])
         # b is still paused
         self.session.xenapi.VDI.remove_from_sm_config.assert_not_called()
+        for c in self.mock_handler.call_args_list:
+            self.assertEqual(c[1], {'resize': True})
+
+
+class TestTapCheckResize(unittest.TestCase):
+    def test_check_resize(self):
+        session = mock.MagicMock()
+        answers = {'OpaqueRef:a': 'True', 'OpaqueRef:b': 'its tapdisk is too old'}
+        session.xenapi.host.call_plugin.side_effect = \
+            lambda host, plugin, fn, args: answers[host]
+
+        self.assertEqual(blktap2.VDI.tap_check_resize(
+            session, 'sr', 'vdi', ['OpaqueRef:a', 'OpaqueRef:b']),
+            {'OpaqueRef:b': 'its tapdisk is too old'})
+
+        session.xenapi.host.call_plugin.assert_called_with(
+            'OpaqueRef:b', 'tapdisk-pause', 'check_resize',
+            {'sr_uuid': 'sr', 'vdi_uuid': 'vdi'})
+
+    @mock.patch('blktap2.util.logException')
+    def test_check_resize_call_failure(self, mock_log):
+        session = mock.MagicMock()
+        # Like an sm without check_resize on the host
+        session.xenapi.host.call_plugin.side_effect = Exception('UNKNOWN_XENAPI_PLUGIN_FUNCTION')
+
+        unsupported = blktap2.VDI.tap_check_resize(session, 'sr', 'vdi', ['OpaqueRef:a'])
+
+        self.assertEqual(list(unsupported), ['OpaqueRef:a'])
+        self.assertIn('update sm', unsupported['OpaqueRef:a'])
+
+
+class TestCallPluginHandler(unittest.TestCase):
+    def test_unpause_resize(self):
+        session = mock.MagicMock()
+        session.xenapi.host.call_plugin.return_value = 'True'
+
+        self.assertTrue(blktap2.VDI.call_pluginhandler(
+            session, 'host ref', 'sr uuid', 'vdi uuid', 'unpause', resize=True))
+
+        session.xenapi.host.call_plugin.assert_called_once_with(
+            'host ref', blktap2.PLUGIN_TAP_PAUSE, 'unpause',
+            {'sr_uuid': 'sr uuid', 'vdi_uuid': 'vdi uuid', 'failfast': 'False',
+             'resize': 'true'})

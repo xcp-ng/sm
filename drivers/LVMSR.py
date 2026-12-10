@@ -61,7 +61,7 @@ DEV_MAPPER_ROOT = os.path.join('/dev/mapper', VG_PREFIX)
 geneology: Dict[str, List[str]] = {}
 CAPABILITIES = ["SR_PROBE", "SR_UPDATE", "SR_TRIM",
         "VDI_CREATE", "VDI_DELETE", "VDI_ATTACH", "VDI_DETACH", "VDI_MIRROR",
-        "VDI_CLONE", "VDI_SNAPSHOT", "VDI_RESIZE", "ATOMIC_PAUSE",
+        "VDI_CLONE", "VDI_SNAPSHOT", "VDI_RESIZE", "VDI_RESIZE_ONLINE", "ATOMIC_PAUSE",
         "VDI_RESET_ON_BOOT/2", "VDI_UPDATE", "VDI_CONFIG_CBT",
         "VDI_ACTIVATE", "VDI_DEACTIVATE"]
 
@@ -1592,7 +1592,6 @@ class LVMVDI(VDI.VDI):
             if not self.sr.lvActivator.deactivateAll():
                 raise xs_errors.XenError("SMGeneral", opterr="deactivation")
 
-    # We only support offline resize
     @override
     def resize(self, sr_uuid, vdi_uuid, size) -> str:
         util.SMlog("LVMVDI.resize for %s" % self.uuid)
@@ -1613,14 +1612,19 @@ class LVMVDI(VDI.VDI):
         if size == self.size:
             return VDI.VDI.get_params(self)
 
+        if self.sr.is_shared() and util.get_hosts_attached_on(self.session, [vdi_uuid]):
+            # The other hosts would keep the old size of the LV
+            raise xs_errors.XenError('VDIResize', opterr='VDI attached on a shared SR')
+        attached = self._get_hosts_to_pause_for_resize(sr_uuid, vdi_uuid)
+
         if not VdiType.isCowImage(self.vdi_type):
             lvSizeOld = self.size
             lvSizeNew = util.roundup(lvutil.LVM_SIZE_INCREMENT, size)
         else:
             lvSizeOld = self.utilisation
             lvSizeNew = self.lvmcowutil.calcVolumeSize(size)
-            if self.sr.provision == "thin":
-                # VDI is currently deflated, so keep it deflated
+            if self.sr.provision == "thin" and not attached:
+                # A detached VDI is deflated, so keep it deflated
                 lvSizeNew = lvSizeOld
         assert(lvSizeNew >= lvSizeOld)
         spaceNeeded = lvSizeNew - lvSizeOld
@@ -1635,29 +1639,29 @@ class LVMVDI(VDI.VDI):
         if logGrowth:
             self.sr.lvmCache.setSize(cbtLog, logSize)
 
-        oldSize = self.size
-        if not VdiType.isCowImage(self.vdi_type):
-            self.sr.lvmCache.setSize(self.lvname, lvSizeNew)
-            self.size = self.sr.lvmCache.getSize(self.lvname)
-            self.utilisation = self.size
-        else:
-            if lvSizeNew != lvSizeOld:
-                self.lvmcowutil.inflate(self.sr.journaler, self.sr.uuid, self.uuid, self.vdi_type, lvSizeNew)
-            if self.vdi_type == VdiType.QCOW2:
-                # We only do this for QCOW2 since qemu-img need to read the chain to resize
-                self._chainSetActive(True, True)
-            self.cowutil.setSizeVirtFast(self.path, size)
-            self.size = self.cowutil.getSizeVirt(self.path)
-            self.utilisation = self.sr.lvmCache.getSize(self.lvname)
+        with self._paused_for_resize(sr_uuid, vdi_uuid, attached):
+            oldSize = self.size
+            if not VdiType.isCowImage(self.vdi_type):
+                self.sr.lvmCache.setSize(self.lvname, lvSizeNew)
+                self.size = self.sr.lvmCache.getSize(self.lvname)
+                self.utilisation = self.size
+            else:
+                if lvSizeNew != lvSizeOld:
+                    self.lvmcowutil.inflate(self.sr.journaler, self.sr.uuid, self.uuid, self.vdi_type, lvSizeNew)
+                if self.vdi_type == VdiType.QCOW2:
+                    # We only do this for QCOW2 since qemu-img need to read the chain to resize.
+                    # Temporary activation, undone by SR.cleanup(): no-op if attached here.
+                    self._chainSetActive(True, True)
+                self.cowutil.setSizeVirtFast(self.path, size)
+                self.size = self.cowutil.getSizeVirt(self.path)
+                self.utilisation = self.sr.lvmCache.getSize(self.lvname)
 
-        vdi_ref = self.sr.srcmd.params['vdi_ref']
-        self.session.xenapi.VDI.set_virtual_size(vdi_ref, str(self.size))
-        self.session.xenapi.VDI.set_physical_utilisation(vdi_ref,
-                str(self.utilisation))
-        self.sr._updateStats(self.sr.uuid, self.size - oldSize)
-        super(LVMVDI, self).resize_cbt(self.sr.uuid, self.uuid, self.size)
-        if self.vdi_type == VdiType.QCOW2:
-            self._chainSetActive(False, True)
+            vdi_ref = self.sr.srcmd.params['vdi_ref']
+            self.session.xenapi.VDI.set_virtual_size(vdi_ref, str(self.size))
+            self.session.xenapi.VDI.set_physical_utilisation(vdi_ref,
+                    str(self.utilisation))
+            self.sr._updateStats(self.sr.uuid, self.size - oldSize)
+            super(LVMVDI, self).resize_cbt(self.sr.uuid, self.uuid, self.size)
         return VDI.VDI.get_params(self)
 
     @override

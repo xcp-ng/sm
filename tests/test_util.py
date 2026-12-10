@@ -356,6 +356,22 @@ class TestUtil(unittest.TestCase):
         self.assertEqual(1, len(attached_on))
         xenapi.VDI.get_by_uuid.assert_called_once_with(vdi_uuids[0])
 
+    def test_get_vdi_migration(self):
+        xenapi = self.mock_session.xenapi
+        xenapi.VDI.get_sm_config.return_value = {'host_OpaqueRef:host': 'RW'}
+        xenapi.VDI.get_VBDs.return_value = ['vbd']
+        xenapi.VM.get_current_operations.return_value = {'task': 'clean_reboot'}
+        self.assertIsNone(util.get_vdi_migration(self.mock_session, 'vdi uuid'))
+
+        for op in ['migrate_send', 'pool_migrate']:
+            xenapi.VM.get_current_operations.return_value = {'task': op}
+            self.assertEqual(util.get_vdi_migration(self.mock_session, 'vdi uuid'), op)
+
+        # Destination of an SXM mirror
+        xenapi.VDI.get_VBDs.return_value = []
+        xenapi.VDI.get_sm_config.return_value = {'base_mirror': 'sr/vdi'}
+        self.assertEqual(util.get_vdi_migration(self.mock_session, 'vdi uuid'), 'mirror')
+
     @mock.patch('util.get_this_host', autospec=True)
     def test_get_all_slaves_none(self, mock_get_this_host):
         # Arrange
