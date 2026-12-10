@@ -68,7 +68,8 @@ JOURNAL_FILE_PREFIX = ".journal-"
 OPS_EXCLUSIVE = [
         "sr_create", "sr_delete", "sr_probe", "sr_attach", "sr_detach",
         "sr_scan", "vdi_init", "vdi_create", "vdi_delete", "vdi_attach",
-        "vdi_detach", "vdi_resize_online", "vdi_snapshot", "vdi_clone"]
+        "vdi_detach", "vdi_resize", "vdi_resize_online", "vdi_snapshot",
+        "vdi_clone"]
 
 DRIVER_CONFIG = {"ATTACH_FROM_CONFIG_WITH_TAPDISK": True}
 
@@ -703,12 +704,25 @@ class FileVDI(VDI.VDI):
         # We already checked it is a cow image.
         size = self.cowutil.validateAndRoundImageSize(int(size))
 
-        jFile = JOURNAL_FILE_PREFIX + self.uuid
+        jFile = os.path.join(self.sr.path, JOURNAL_FILE_PREFIX + self.uuid)
         try:
             self.cowutil.setSizeVirt(self.path, size, jFile)
         except:
             # Revert the operation
-            self.cowutil.revert(self.path, jFile)
+            try:
+                self.cowutil.revert(self.path, jFile)
+            except Exception as e:
+                util.SMlog("Failed to revert the resize of %s: %s" % (self.path, e))
+                # Without journal, vhd-util already reverted the resize.
+                # If we can't tell, assume the journal is there.
+                try:
+                    journal = util.ioretry(lambda: util.pathexists(jFile))
+                except Exception:
+                    journal = True
+                if journal:
+                    raise xs_errors.XenError(
+                        'VDIUnavailable', opterr='resize failed, then its revert: '
+                        'the image may be damaged, its journal is %s' % jFile)
             raise xs_errors.XenError('VDISize', opterr='resize operation failed')
 
         old_size = self.size

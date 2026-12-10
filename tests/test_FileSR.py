@@ -453,6 +453,89 @@ hidden: 0
         self.assertEqual("vdi_attach_from_config",
                          config['command'])
 
+    def create_resize_vdi(self):
+        sr = mock.MagicMock()
+        sr.path = "sr_path"
+        vdi = createFakeFileVDI(sr, 'some VDI UUID')
+        vdi.sr = sr
+        vdi.session = mock.MagicMock()
+        vdi.exists = True
+        vdi.size = 10 * 1024 * 1024 * 1024
+        vdi.cowutil = mock.MagicMock()
+        vdi.cowutil.validateAndRoundImageSize.side_effect = lambda size: size
+        vdi.cowutil.getSizeVirt.return_value = 12 * 1024 * 1024 * 1024
+        vdi._db_update = mock.MagicMock()
+        return vdi
+
+    @mock.patch('VDI.VDI.resize_cbt')
+    def test_resize(self, mock_resize_cbt):
+        vdi = self.create_resize_vdi()
+
+        vdi.resize('some SR UUID', vdi.uuid, 12 * 1024 * 1024 * 1024)
+
+        # The journal is in the SR, not in the current directory
+        vdi.cowutil.setSizeVirt.assert_called_once_with(
+            vdi.path, 12 * 1024 * 1024 * 1024,
+            os.path.join('sr_path', FileSR.JOURNAL_FILE_PREFIX + vdi.uuid))
+        self.assertEqual(vdi.size, 12 * 1024 * 1024 * 1024)
+        mock_resize_cbt.assert_called_once_with(
+            vdi.sr.uuid, vdi.uuid, 12 * 1024 * 1024 * 1024)
+
+    def test_resize_failure_reverts(self):
+        vdi = self.create_resize_vdi()
+        vdi.cowutil.setSizeVirt.side_effect = util.CommandException(1)
+
+        with self.assertRaises(xs_errors.SROSError) as e:
+            vdi.resize('some SR UUID', vdi.uuid, 12 * 1024 * 1024 * 1024)
+
+        self.assertEqual(e.exception.errno, 79)  # VDISize
+        vdi.cowutil.revert.assert_called_once_with(
+            vdi.path, os.path.join('sr_path', FileSR.JOURNAL_FILE_PREFIX + vdi.uuid))
+
+    # Nothing left in the SR, os.stat() is mocked for the rest
+    @mock.patch('FileSR.util.pathexists', autospec=True,
+                side_effect=lambda path: not path.startswith('sr_path'))
+    def test_resize_revert_failure_keeps_error(self, mock_exists):
+        vdi = self.create_resize_vdi()
+        vdi.cowutil.setSizeVirt.side_effect = util.CommandException(1)
+        # vhd-util already reverted and removed the journal
+        vdi.cowutil.revert.side_effect = util.CommandException(2)
+
+        with self.assertRaises(xs_errors.SROSError) as e:
+            vdi.resize('some SR UUID', vdi.uuid, 12 * 1024 * 1024 * 1024)
+
+        self.assertEqual(e.exception.errno, 79)  # VDISize
+        mock_exists.assert_any_call(
+            os.path.join('sr_path', FileSR.JOURNAL_FILE_PREFIX + vdi.uuid))
+
+    @mock.patch('FileSR.util.pathexists', autospec=True, return_value=True)
+    def test_resize_revert_failure_with_journal(self, mock_exists):
+        vdi = self.create_resize_vdi()
+        vdi.cowutil.setSizeVirt.side_effect = util.CommandException(1)
+        # vhd-util couldn't revert, and neither could we
+        vdi.cowutil.revert.side_effect = util.CommandException(2)
+
+        with self.assertRaises(xs_errors.SROSError) as e:
+            vdi.resize('some SR UUID', vdi.uuid, 12 * 1024 * 1024 * 1024)
+
+        self.assertEqual(e.exception.errno, 46)  # VDIUnavailable
+        self.assertIn('may be damaged', str(e.exception))
+
+    @mock.patch('FileSR.util.time.sleep', autospec=True)
+    @mock.patch('FileSR.util.pathexists', autospec=True,
+                side_effect=util.CommandException(errno.EIO))
+    def test_resize_revert_failure_journal_unknown(self, mock_exists, mock_sleep):
+        vdi = self.create_resize_vdi()
+        vdi.cowutil.setSizeVirt.side_effect = util.CommandException(1)
+        vdi.cowutil.revert.side_effect = util.CommandException(2)
+
+        with self.assertRaises(xs_errors.SROSError) as e:
+            vdi.resize('some SR UUID', vdi.uuid, 12 * 1024 * 1024 * 1024)
+
+        # The journal may be there
+        self.assertEqual(e.exception.errno, 46)  # VDIUnavailable
+        self.assertIn('may be damaged', str(e.exception))
+
 
 class FakeSharedFileSR(FileSR.SharedFileSR):
     """
@@ -751,3 +834,29 @@ class TestFileSR(unittest.TestCase):
         sr.attach(None)
 
         mock_chmod.assert_called_with(mount_dst, mode=0o700)
+
+    @mock.patch('FileSR.lock.Lock', autospec=True)
+    @mock.patch('SRCommand.SRCommand._run', autospec=True)
+    def test_vdi_resize_takes_sr_lock(self, mock_run, mock_lock):
+        sr_uuid = str(uuid.uuid4())
+        sr = FileSR.FileSR(None, sr_uuid)
+        sr.uuid = sr_uuid
+        sr.dconf = {'location': '/some/path'}
+        sr.load(sr_uuid)
+        sr.vdi = mock.MagicMock()
+        sr.cleanup = mock.MagicMock()
+        sr_lock = mock_lock.return_value
+
+        def check_locked(srcmd, sr, target):
+            sr_lock.acquire.assert_called_once_with()
+            sr_lock.release.assert_not_called()
+        mock_run.side_effect = check_locked
+
+        srcmd = SRCommand.SRCommand(FileSR.DRIVER_INFO)
+        srcmd.cmd = 'vdi_resize'
+        srcmd.vdi_uuid = str(uuid.uuid4())
+
+        srcmd._run_locked(sr)
+
+        mock_run.assert_called_once()
+        sr_lock.release.assert_called_once_with()
