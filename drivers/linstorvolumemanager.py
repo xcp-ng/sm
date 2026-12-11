@@ -37,6 +37,7 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 import contextlib
+import fcntl
 import zipfile
 
 # Persistent prefix to add to RAW persistent volumes.
@@ -54,6 +55,8 @@ DATABASE_BACKUP_DIR_MAIN = Path(DATABASE_PATH)
 DATABASE_BACKUP_DIR_SPARE = Path("/var/lib/linstor.d/db-backups")
 DATABASE_BACKUP_NAME_FORMAT = "linstor_database_backup-{}-{}"
 DATABASE_BACKUP_RETENTION = 10
+DATABASE_BACKUP_LOCK_PATH = Path("/var/lib/linstor.d/db-backups.lock")
+DATABASE_BACKUP_LOCK_TIMEOUT = 10
 DATABASE_BACKUP_DATE_FORMAT = "%Y%m%d_%H%M%S"
 LINSTOR_SATELLITE_PORT = 3366
 
@@ -1912,36 +1915,64 @@ class LinstorVolumeManager(object):
         return (datetime.now() - cls._get_latest_database_backup()[1]).total_seconds()
 
     def database_backup(self, name=""):
-        # Create new backup
-        date = datetime.now().strftime(DATABASE_BACKUP_DATE_FORMAT)
-        filename = DATABASE_BACKUP_NAME_FORMAT.format(date, name)
-        self._linstor.controller_backupdb(filename)
-        # Relative path are ok for a secondary backup filename:
-        # https://github.com/LINBIT/linstor-server/blob/3e9306a9d8215606544c64c50ced150625ee4926/controller/src/main/java/com/linbit/linstor/api/rest/v1/Controller.java#L408
-        self._linstor.controller_backupdb(f"../linstor.d/db-backups/{filename}")
+        """
+        Create a new backup in DATABASE_BACKUP_DIR_SPARE, outside of `/var/lib/linstor`.
+        The file is written on the controller node, which may not be the calling host.
+        There, under DATABASE_BACKUP_LOCK_PATH, old backups are first pruned (light check)
+        and then the new one is written: pruning and writing never overlap, so a file being
+        written is never removed, and there are never more than DATABASE_BACKUP_RETENTION
+        files once the new one is written.
+        Raise LinstorDatabaseBackupError if the lock can't be taken in time (a backup is
+        skipped rather than blocking the caller) or if the backup can't be done remotely.
+        """
+
+        if not self.is_controller():
+            self._remote_database_backup(name)
+            return
+
+        self.database_backup_on_controller(name, self._linstor)
+
+    @classmethod
+    def database_backup_on_controller(cls, name="", lin=None):
+        """
+        Do the backup, see `database_backup`. Must be called on the controller node.
+        :param linstor.Linstor lin: Client to use, a new one is created if not set.
+        """
+
+        if not LinstorVolumeManager.is_controller():
+            raise Exception('not the controller node')
+
+        if lin is None:
+            lin = cls._create_linstor_instance(uri=None)
+
+        with cls._database_backup_lock():
+            cls._prune_database_backups(check_data=False)
+            date = datetime.now().strftime(DATABASE_BACKUP_DATE_FORMAT)
+            filename = DATABASE_BACKUP_NAME_FORMAT.format(date, name)
+            # Relative path are ok for a backup filename:
+            # https://github.com/LINBIT/linstor-server/blob/3e9306a9d8215606544c64c50ced150625ee4926/controller/src/main/java/com/linbit/linstor/api/rest/v1/Controller.java#L408
+            try:
+                lin.controller_backupdb(f"../linstor.d/db-backups/{filename}")
+            except Exception:
+                # Never leave a partial file behind.
+                with contextlib.suppress(OSError):
+                    (DATABASE_BACKUP_DIR_SPARE / f"{filename}.zip").unlink()
+                raise
         util.SMlog(f"[database_backup] Created: {filename}", priority=util.LOG_INFO)
 
     @classmethod
     def database_backup_validate_and_prune(cls):
         """
-        Removes old backup based on two criterias:
-        - Validity of the zipfile done by self._check_database_backup.
-        - Number of valid files found, only the nth latest are kept.
+        Fully validate (CRC included) and prune the backups, under DATABASE_BACKUP_LOCK_PATH.
+        Called by the health check on the controller. If the lock can't be taken in time,
+        the cleanup is skipped: it will be done by the next call.
         """
-        for directory in (DATABASE_BACKUP_DIR_MAIN, DATABASE_BACKUP_DIR_SPARE):
-            valid_backup_count = 0
-            # Validate file and apply retention
-            for database_backup_path, _ in cls._get_sorted_database_backup(directory):
-                try:
-                    cls._check_database_backup(database_backup_path)
-                    valid_backup_count += 1
-                    if valid_backup_count < DATABASE_BACKUP_RETENTION:
-                        continue
-                except LinstorDatabaseBackupError as error:
-                    util.SMlog(f"[database_backup] Check failed `{error}` [{database_backup_path}]",
-                               priority=util.LOG_ERR)
-                with contextlib.suppress(OSError):
-                    os.unlink(database_backup_path)
+
+        try:
+            with cls._database_backup_lock():
+                cls._prune_database_backups(check_data=True)
+        except LinstorDatabaseBackupError as error:
+            util.SMlog(f"[database_backup] Cleanup skipped: {error}", priority=util.LOG_WARNING)
 
     @classmethod
     def get_all_group_names(cls, base_name):
@@ -2838,11 +2869,69 @@ class LinstorVolumeManager(object):
         properties.namespace = self._build_volume_namespace(volume_uuid)
         return properties
 
+    @staticmethod
+    @contextlib.contextmanager
+    def _database_backup_lock():
+        """
+        Exclusive lock on the backup directory, to be taken on the controller. It is a flock,
+        released by the kernel if the process dies. Raise LinstorDatabaseBackupError after
+        DATABASE_BACKUP_LOCK_TIMEOUT seconds.
+        """
+
+        DATABASE_BACKUP_LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
+        with open(DATABASE_BACKUP_LOCK_PATH, "a") as lock_file:
+            deadline = time.monotonic() + DATABASE_BACKUP_LOCK_TIMEOUT
+            while True:
+                try:
+                    fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError as e:
+                    if time.monotonic() >= deadline:
+                        raise LinstorDatabaseBackupError(
+                            f"timeout ({DATABASE_BACKUP_LOCK_TIMEOUT}s) waiting for the backup lock"
+                        ) from e
+                    time.sleep(0.05)
+            try:
+                yield
+            finally:
+                fcntl.flock(lock_file, fcntl.LOCK_UN)
+
+    def _remote_database_backup(self, name):
+        PLUGIN_CMD = 'databaseBackup'
+
+        node_name = get_controller_node_name()
+        if not node_name:
+            raise LinstorDatabaseBackupError("cannot get controller node name to create a backup")
+
+        session = util.timeout(5, util.ApiSession, "SM-database-backup").session
+        for host_ref, host_record in session.xenapi.host.get_all_records().items():
+            if host_record['hostname'] != node_name:
+                continue
+
+            try:
+                if util.strtobool(session.xenapi.host.call_plugin(
+                    host_ref, PLUGIN, PLUGIN_CMD, {'name': name}
+                )):
+                    return
+            except Exception as e:
+                raise LinstorDatabaseBackupError(
+                    f"failed to create a backup on the controller node `{node_name}`: {e}"
+                ) from e
+
+            raise LinstorDatabaseBackupError(
+                f"failed to create a backup on the controller node `{node_name}`"
+            )
+
+        raise LinstorDatabaseBackupError(
+            f"cannot find the controller node `{node_name}` to create a backup"
+        )
+
     @classmethod
     def _list_database_backups(cls, database_backup_dir):
         """
         List all visible backup files in database_backup_dir.
-        DATABASE_BACKUP_DIR_MAIN is only available on the Linstor Controller.
+        DATABASE_BACKUP_DIR_MAIN is only available on the Linstor Controller
+        (legacy location, no backup is written there anymore).
         DATABASE_BACKUP_DIR_SPARE will list backups previously made when the Host was the Linstor Controller.
         This may not be useful information if it is not the Controller anymore.
         """
@@ -2866,26 +2955,27 @@ class LinstorVolumeManager(object):
     @classmethod
     def _get_latest_database_backup(cls):
         """
-        Return the latest backup in DATABASE_BACKUP_DIR_MAIN, and its creation date.
+        Return the latest backup in DATABASE_BACKUP_DIR_SPARE, and its creation date.
         Returns (None, timestamp(0)) when none are found.
-        None will be found if it is not called on the Linstor Controller.
+        None will be found if the host has never been the Linstor Controller.
         (cf _list_database_backups)
         """
-        return max(cls._list_database_backups(DATABASE_BACKUP_DIR_MAIN),
+        return max(cls._list_database_backups(DATABASE_BACKUP_DIR_SPARE),
                    default=(None, datetime.fromtimestamp(0)),
                    key=lambda p: p[1])
 
     @classmethod
-    def _check_database_backup(cls, database_backup_path):
+    def _check_database_backup(cls, database_backup_path, check_data=True):
         """
         Make some validation of a database backup zip-file.
-        Check its a valid zipfile, and CRC-test its content.
+        Check its a valid zipfile, and, if `check_data` is set,
+        CRC-test its content: this reads the whole file.
         Check it contains a non-empty linstordb.mv.db file.
         Always raises a LinstorDatabaseBackupError if checks failed.
         """
         try:
             with zipfile.ZipFile(database_backup_path, mode="r") as archive:
-                if archive.testzip() is not None:
+                if check_data and archive.testzip() is not None:
                     raise LinstorDatabaseBackupError("zip archive CRC failed")
                 linstordb = next((
                     f
@@ -2898,6 +2988,37 @@ class LinstorVolumeManager(object):
                     raise LinstorDatabaseBackupError("linstordb.mv.db is empty")
         except (FileNotFoundError, zipfile.BadZipFile, zipfile.LargeZipFile) as e:
             raise LinstorDatabaseBackupError(e) from e
+
+    @classmethod
+    def _prune_database_backups(cls, check_data):
+        """
+        Removes old backup based on two criterias:
+        - Validity of the zipfile done by self._check_database_backup. The data CRC is
+          only checked if `check_data` is set: it reads all the files, which takes seconds
+          for a big database. The light check is enough to find a partial file.
+        - Number of valid files found, only the nth latest are kept: the retention
+          includes the backup about to be written, i.e. DATABASE_BACKUP_RETENTION - 1
+          files remain after the prune.
+        DATABASE_BACKUP_DIR_MAIN is also cleaned, even if backups are not
+        written there anymore: some may remain from previous versions.
+        Must be called with the backup lock held.
+        """
+
+        for directory in (DATABASE_BACKUP_DIR_MAIN, DATABASE_BACKUP_DIR_SPARE):
+            valid_backup_count = 0
+            for database_backup_path, _ in cls._get_sorted_database_backup(directory):
+                try:
+                    cls._check_database_backup(database_backup_path, check_data)
+                    valid_backup_count += 1
+                    if valid_backup_count < DATABASE_BACKUP_RETENTION:
+                        continue
+                except LinstorDatabaseBackupError as error:
+                    util.SMlog(
+                        f"[database_backup] Check failed `{error}` [{database_backup_path}]",
+                        priority=util.LOG_ERR
+                    )
+                with contextlib.suppress(OSError):
+                    os.unlink(database_backup_path)
 
     @classmethod
     def _build_sr_namespace(cls):
