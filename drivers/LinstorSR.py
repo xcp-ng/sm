@@ -1609,9 +1609,9 @@ class LinstorSR(SR.SR):
         This operation should not prevent the underlying action to be successful.
         Hence all Exceptions are caught and logged.
         """
-        if not self._linstor:
-            self._reconnect()
         try:
+            if not self._linstor:
+                self._reconnect()
             assert self._linstor
             self._linstor.database_backup(name)
         except Exception as e:

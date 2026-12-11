@@ -1163,6 +1163,15 @@ def health_check(session, args):
     return format_result()
 
 
+def database_backup(session, args):
+    try:
+        LinstorVolumeManager.database_backup_on_controller(args.get('name', ''))
+        return str(True)
+    except Exception as e:
+        util.SMlog('linstor-manager:database_backup error: {}'.format(e))
+    return str(False)
+
+
 def create_node_interface(session, args):
     group_name = args['groupName']
     hostname = args['hostname']
@@ -1322,6 +1331,8 @@ if __name__ == '__main__':
         'destroyDrbdVolumes': destroy_drbd_volumes,
         'getDrbdOpeners': get_drbd_openers,
         'healthCheck': health_check,
+
+        'databaseBackup': database_backup,
 
         'createNodeInterface': create_node_interface,
         'destroyNodeInterface': destroy_node_interface,
