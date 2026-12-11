@@ -55,5 +55,5 @@ class TestUndoClone(unittest.TestCase):
         self.undo_clone()
 
         invalidate = self.index(mock.call.linstor.invalidate_volume_image_info(VDI_UUID))
-        rename = self.index(mock.call.linstor.update_volume_uuid(VDI_UUID, 'DELETED_' + VDI_UUID, force=True))
+        rename = self.index(mock.call.linstor.mark_volume_for_deletion(VDI_UUID, force=True))
         self.assertLess(invalidate, rename)

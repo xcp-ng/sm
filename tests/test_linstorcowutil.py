@@ -190,7 +190,7 @@ class TestLinstorVolumeManagerImageInfo(unittest.TestCase):
                 mock.patch.object(LinstorVolumeManager, '_destroy_resource', side_effect=Exception('in use')):
             manager._build_volumes(repair=True)
 
-        deleted_uuid = 'DELETED_' + VDI_UUID
+        deleted_uuid = 'DELETED_0_' + VDI_UUID
         for prop in LinstorVolumeManager.IMAGE_INFO_PROPS:
             self.assertEqual(get_prop(manager, deleted_uuid, prop), INVALID)
         self.assertIsNone(get_prop(manager, VDI_UUID, LinstorVolumeManager.PROP_VOLUME_NAME))

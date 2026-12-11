@@ -85,6 +85,7 @@ class TestParentCheckedBeforeAnyWrite(unittest.TestCase):
     def test_coalesce_already_done_is_not_checked(self):
         # The merge was done before an interruption: only the relink is left.
         self.sr.journaler.get.return_value = '1'
+        self.vdi.parent.getAllLeaves.return_value = []
         for name in ('lock', 'unlock', 'scan', 'deleteVDI'):
             setattr(self.sr, name, mock.Mock())
         self.sr._coalesce(self.vdi)
