@@ -2012,6 +2012,57 @@ class TestSR(unittest.TestCase):
 
         self.assertNotIn('vhd-parent', mock_parent.delConfig.call_args)
 
+    def _leaf_with_parent(self):
+        mock_parent = mock.MagicMock()
+        mock_parent.uuid = str(uuid.uuid4())
+        mock_parent.vdi_type = VdiType.QCOW2
+        mock_parent.parent = None
+        mock_parent.getSizePhys.return_value = 10 * MEGA
+
+        mock_vdi = mock.MagicMock()
+        mock_vdi.uuid = str(uuid.uuid4())
+        mock_vdi.vdi_type = VdiType.QCOW2
+        mock_vdi.sizeVirt = 60 * 1024 * MEGA
+        mock_vdi.getSizePhys.return_value = 10 * MEGA
+        mock_vdi.parent = mock_parent
+        return mock_vdi, mock_parent
+
+    def test_doCoalesceLeaf_offline_grows_parent_in_caller_context(self):
+        """Offline leaf-coalesce: the caller paused the leaf, grow the parent
+        without pausing again."""
+        sr = create_cleanup_sr(self.xapi_mock)
+        sr.journaler = mock.create_autospec(fjournaler.Journaler)
+        mock_vdi, mock_parent = self._leaf_with_parent()
+
+        sr._doCoalesceLeaf(mock_vdi, False)
+
+        mock_parent._increaseSizeVirt.assert_called_once_with(
+            mock_vdi.sizeVirt, atomic=False)
+        mock_vdi._coalesceCowImage.assert_called_once()
+        mock_vdi._coalesceCowImageOnHost.assert_not_called()
+
+    def test_doCoalesceLeaf_online_grows_parent_atomically_before_commit(self):
+        """Online leaf-coalesce: the leaf's tapdisk has the parent open, so the
+        parent must be grown paused (and the tapdisk refreshed) before the
+        commit is requested on the host running it."""
+        sr = create_cleanup_sr(self.xapi_mock)
+        sr.journaler = mock.create_autospec(fjournaler.Journaler)
+        mock_vdi, mock_parent = self._leaf_with_parent()
+        host_ref = "OpaqueRef:remote-host"
+        sr.hasLeavesAttachedOn = mock.MagicMock(
+            return_value={"host_%s" % host_ref: host_ref})
+
+        calls = mock.MagicMock()
+        calls.attach_mock(mock_parent._increaseSizeVirt, "grow_parent")
+        calls.attach_mock(mock_vdi._coalesceCowImageOnHost, "commit_on_host")
+
+        sr._doCoalesceLeaf(mock_vdi, True)
+
+        self.assertEqual(calls.mock_calls[:2], [
+            mock.call.grow_parent(mock_vdi.sizeVirt, atomic=True),
+            mock.call.commit_on_host(host_ref, mock_vdi),
+        ])
+
 
 class TestLockGCActive(unittest.TestCase):
     @override
