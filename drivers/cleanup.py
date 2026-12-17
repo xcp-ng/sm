@@ -2925,8 +2925,8 @@ class SR(object):
         self.journaler.create(VDI.JRN_LEAF, vdi.uuid, vdi.parent.uuid)
         self._prepareCoalesceLeaf(vdi)
         vdi.parent._setHidden(False)
-        vdi.parent._increaseSizeVirt(vdi.sizeVirt, False)
         host_refs = self.hasLeavesAttachedOn(vdi) if coalesce_on_remote else None
+        vdi.parent._increaseSizeVirt(vdi.sizeVirt, atomic=bool(host_refs))
         if host_refs:
             util.fistpoint.activate("LVHDRT_coaleaf_before_coalesce", self.uuid)
             _, host_ref = next(iter(host_refs.items()))
