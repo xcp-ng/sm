@@ -82,7 +82,7 @@ DRIVER_INFO = {
 OPS_EXCLUSIVE = [
         "sr_create", "sr_delete", "sr_attach", "sr_detach", "sr_scan",
         "sr_update", "vdi_create", "vdi_delete", "vdi_resize", "vdi_snapshot",
-        "vdi_clone"]
+        "vdi_clone", "vdi_data_destroy"]
 
 # Log if snapshot pauses VM for more than this many seconds
 LONG_SNAPTIME = 60
